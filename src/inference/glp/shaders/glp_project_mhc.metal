@@ -24,7 +24,9 @@ struct GlpProjectMhcParams {
 // Old length over new length, from their squares. Lengths of 1e-6 or less, and
 // those whose square is beyond F32, have none to give back.
 inline float glp_length_ratio(float2 squares) {
-    const bool restore = all(squares > 1e-12f) && all(squares < 3e38f);
+    // The exponent bits, because fast math assumes that nothing is infinite.
+    const bool finite = all((as_type<uint2>(squares) & 0x7f800000u) != 0x7f800000u);
+    const bool restore = finite && all(squares > 1e-12f);
     return restore ? sqrt(squares.x) / sqrt(squares.y) : 1.0f;
 }
 

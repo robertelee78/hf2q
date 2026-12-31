@@ -422,6 +422,15 @@ impl Envelope {
         } else {
             cache_identity(bytes, target, alpha)
         };
+        // hf2q 0.1.40 read some of these files and did not keep the length. Its
+        // saved conversations must not be taken for this one's.
+        let cache_identity = if vector.mode == GlpMode::ProjectKeepNorm {
+            let mut hash = Sha256::new_with_prefix(b"hf2q.glp.keep-norm.v1\0");
+            hash.update(cache_identity);
+            hash.finalize().into()
+        } else {
+            cache_identity
+        };
         Ok(Self {
             vector,
             checkpoint,

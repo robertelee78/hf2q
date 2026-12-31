@@ -676,8 +676,10 @@ inline void ig_steer(constant InkDose &s, device const float *direction, thread 
         }
         before = ig_group<false>(before, t, tid);
         after = ig_group<false>(after, t, tid);
-        // A length of 1e-6 or less has no direction worth keeping.
-        if (before > 1e-12f && after > 1e-12f) ratio = sqrt(before / after);
+        // A length of 1e-6 or less has no direction worth keeping, and one whose
+        // square is beyond F32 is not known.
+        const bool finite = all((as_type<uint2>(float2(before, after)) & 0x7f800000u) != 0x7f800000u);
+        if (finite && before > 1e-12f && after > 1e-12f) ratio = sqrt(before) / sqrt(after);
         for (uint i = 0; i < 9; ++i) y[i] = ig_b((y[i] + scale * direction[i * 256 + tid]) * ratio);
         return;
     }

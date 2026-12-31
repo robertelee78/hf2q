@@ -132,9 +132,10 @@ impl BoundStandard {
         self.banks.get(&layer).is_none_or(|bank| bank.identity)
     }
 
-    /// No layer has more than one direction.
+    /// Taking a coefficient times one direction is all there is to do, so that
+    /// a kernel can do it when it reads the state.
     pub(crate) fn single(&self) -> bool {
-        self.rank == 1
+        self.rank == 1 && !self.keep_norm
     }
 
     /// The directions span the four streams of a row instead of their mean.

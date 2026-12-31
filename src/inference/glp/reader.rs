@@ -300,6 +300,15 @@ fn parse_gguf(
                 return Err(GlpError::Malformed(format!("duplicate or mistyped {key}")));
             }
         }
+        // The switch is easy to lose here: arrays are skipped, a second value
+        // would replace the first, and any byte but zero would be true.
+        if KEEP_NORM.contains(&key.as_str())
+            && (value_type != 7
+                || metadata.contains_key(&key)
+                || !matches!(bytes.get(reader.pos), Some(0 | 1)))
+        {
+            return Err(GlpError::Malformed(format!("{key} must be one GGUF bool")));
+        }
         if value_type == 9 {
             read_string_or_skip_array(&mut reader, value_type)?;
             continue;
