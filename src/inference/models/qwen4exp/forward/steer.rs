@@ -83,7 +83,8 @@ impl Run<'_, '_, '_> {
         }
         // The next layer adds the branch and takes the steering in one step.
         // For few rows the coefficients need one of their own.
-        let one = glp.streams == Reduction::Concat && glp.rank == 1;
+        // Neither step can keep the length.
+        let one = glp.streams == Reduction::Concat && glp.rank == 1 && !glp.bound.keep_norm();
         if one && self.rows > SMALL {
             x.steer = Some(layer);
             return Ok(());
@@ -225,6 +226,14 @@ impl Run<'_, '_, '_> {
             Size::Groups(glp.rank, rows, 256),
         )?;
         self.pass.barrier();
+        if glp.bound.keep_norm() {
+            return self.pass.run(
+                "glp_projection_apply_norm_f32",
+                params,
+                &[(1, state, 0), (2, &bank.directions, 0), (3, coefficients, 0)],
+                Size::Groups(streams, rows, 256),
+            );
+        }
         self.pass.run(
             "glp_projection_apply_f32",
             params,

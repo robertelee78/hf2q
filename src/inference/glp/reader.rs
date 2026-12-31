@@ -18,6 +18,7 @@
 //! 6. `project` vectors never merge with any other control vector
 //!    (enforced by the loader API: one vector per engine binding).
 
+use super::standard::support::{keep_norm, KEEP_NORM};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -79,6 +80,32 @@ impl GlpHookPoint {
 pub enum GlpMode {
     Add,
     Project,
+    /// Project, then give every changed token its old length back.
+    ProjectKeepNorm,
+}
+
+impl GlpMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Project => "project",
+            Self::ProjectKeepNorm => "project_preserve_norm",
+        }
+    }
+
+    /// Removes a component, with or without giving the length back.
+    pub fn projects(self) -> bool {
+        self != Self::Add
+    }
+
+    /// Without the question of the length.
+    pub(super) fn plain(self) -> Self {
+        if self.projects() { Self::Project } else { Self::Add }
+    }
+
+    pub(super) fn keeping_norm(self, keep: bool) -> Self {
+        if keep && self == Self::Project { Self::ProjectKeepNorm } else { self }
+    }
 }
 
 #[derive(Debug)]
@@ -133,7 +160,6 @@ pub struct GlpVector {
 enum MetaValue {
     U32(u32),
     F32(f32),
-    #[allow(dead_code)]
     Bool(bool),
     Str(String),
 }
@@ -395,6 +421,15 @@ impl GlpVector {
             }
             Some(_) => return Err(GlpError::Malformed("glp.mode must be a string".into())),
         };
+        let mode = mode.keeping_norm(
+            keep_norm(KEEP_NORM.map(|key| {
+                metadata.get(key).map(|value| match value {
+                    MetaValue::Bool(value) => Some(*value),
+                    _ => None,
+                })
+            }))
+            .map_err(GlpError::Conformance)?,
+        );
 
         // Gate 2: hook point — must be a spec-recognized value. The value
         // is stored; the family bind enforces the site match (a residual

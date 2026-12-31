@@ -756,6 +756,7 @@ impl Deepseek4Model {
                             registry,
                             &output_state,
                             direction,
+                            glp.mode(),
                             glp.alpha,
                             rows as u32,
                             hc as u32,

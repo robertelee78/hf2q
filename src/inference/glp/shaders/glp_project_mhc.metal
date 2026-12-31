@@ -18,7 +18,15 @@ struct GlpProjectMhcParams {
     uint hidden;
     uint per_stream_directions;
     float alpha;
+    uint keep_norm; // give every changed row its old length back
 };
+
+// Old length over new length, from their squares. Lengths of 1e-6 or less, and
+// those whose square is beyond F32, have none to give back.
+inline float glp_length_ratio(float2 squares) {
+    const bool restore = all(squares > 1e-12f) && all(squares < 3e38f);
+    return restore ? sqrt(squares.x) / sqrt(squares.y) : 1.0f;
+}
 
 kernel void glp_project_mhc_f32(
     constant GlpProjectMhcParams& params [[buffer(0)]],
@@ -46,6 +54,7 @@ kernel void glp_project_mhc_f32(
 
     // threadgroup tree reduction on the 256-thread window
     threadgroup float partial[256];
+    threadgroup float2 lengths[256];
     partial[tid_in_tg] = local_dot;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint stride = 128; stride > 0; stride >>= 1) {
@@ -56,6 +65,26 @@ kernel void glp_project_mhc_f32(
     }
     float dot = partial[0];
     const float scale = params.alpha * dot / norm_sq;
+    if (params.keep_norm != 0 && scale != 0.0f) {
+        float2 squares = 0.0f;
+        for (uint col = tid_in_tg; col < params.hidden; col += tg_size) {
+            const float2 v = float2(slice[col], slice[col] - scale * d[col]);
+            squares += v * v;
+        }
+        lengths[tid_in_tg] = squares;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = 128; stride > 0; stride >>= 1) {
+            if (tid_in_tg < stride) {
+                lengths[tid_in_tg] += lengths[tid_in_tg + stride];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const float ratio = glp_length_ratio(lengths[0]);
+        for (uint col = tid_in_tg; col < params.hidden; col += tg_size) {
+            slice[col] = (slice[col] - scale * d[col]) * ratio;
+        }
+        return;
+    }
     for (uint col = tid_in_tg; col < params.hidden; col += tg_size) {
         slice[col] -= scale * d[col];
     }

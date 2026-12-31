@@ -102,6 +102,7 @@ const KNOWN: &[&str] = &[
     "glp.mode",
     "glp.orientation_margin",
     "glp.orthonormal",
+    "glp.preserve_norm",
     "glp.probe_sha256",
     "glp.rank",
     "glp.resid_norm_median",
@@ -111,23 +112,39 @@ const KNOWN: &[&str] = &[
     "glp.validation",
 ];
 
+/// The two names of the switch that gives a steered token its old length back.
+/// The second is that of the control vectors GLP grew out of.
+pub(crate) const KEEP_NORM: [&str; 2] = ["glp.preserve_norm", "controlvector.preserve_norm"];
+
+/// Whether a file asks for the old length. `None`: no such key; `Some(None)`: it is
+/// not a boolean.
+pub(crate) fn keep_norm(declared: [Option<Option<bool>>; 2]) -> Result<bool, String> {
+    if let Some(at) = declared.iter().position(|value| *value == Some(None)) {
+        return Err(format!("{} must be a GGUF bool", KEEP_NORM[at]));
+    }
+    match declared.map(Option::flatten) {
+        [Some(a), Some(b)] if a != b => Err(format!(
+            "{}={a} and {}={b} contradict each other",
+            KEEP_NORM[0], KEEP_NORM[1]
+        )),
+        values => Ok(values.contains(&Some(true))),
+    }
+}
+
+/// [`keep_norm`] of a file's metadata.
+pub(super) fn keeps_norm(metadata: &BTreeMap<String, Value>) -> Result<bool, String> {
+    keep_norm(KEEP_NORM.map(|key| {
+        metadata.get(key).map(|value| match value {
+            Value::Bool(value) => Some(*value),
+            _ => None,
+        })
+    }))
+}
+
 /// What no hf2q engine implements, whatever the model.
 fn unimplemented(wire: &Wire) -> Vec<String> {
     let mut reasons = Vec::new();
-    let norm = ["glp.preserve_norm", "controlvector.preserve_norm"];
-    match norm.map(|key| wire.metadata.get(key)) {
-        [Some(Value::Bool(a)), Some(Value::Bool(b))] if a != b => reasons.push(format!(
-            "{}={a} and {}={b} contradict each other (restoring the original norm)",
-            norm[0], norm[1]
-        )),
-        values => {
-            for (key, value) in norm.iter().zip(values) {
-                if !matches!(value, None | Some(Value::Bool(false))) {
-                    reasons.push(format!("{key} (restoring the original norm)"));
-                }
-            }
-        }
-    }
+    reasons.extend(keeps_norm(&wire.metadata).err());
     for key in ["glp.clamp_tau", "glp.layer_taus"] {
         if wire.metadata.contains_key(key) {
             reasons.push(format!("{key} (clamp thresholds)"));

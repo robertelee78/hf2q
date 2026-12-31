@@ -65,6 +65,9 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
             }
         );
         println!("Mode: {}", report["mode"].as_str().unwrap_or(""));
+        if report["preserve_norm"] == true {
+            println!("Keeps the length of every steered token");
+        }
         println!("Hook: {}", vector.hook.as_str());
         println!("Coverage: {}", report["coverage"]);
         println!(

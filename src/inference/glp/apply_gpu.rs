@@ -2,7 +2,8 @@
 //! activation buffer, in the same encoder discipline as the family forward.
 //!
 //! - add:     `row += alpha * d`                (add_bias_row_2d shape)
-//! - project: `row -= alpha * (row·d̂)d̂`        (custom glp_project_f32)
+//! - project: `row -= alpha * (row·d̂)d̂`        (custom glp_project_f32),
+//!   and for `ProjectKeepNorm` the row then gets its old length back
 //!
 //! The projection kernel's source lives in-tree (`shaders/glp_project.metal`)
 //! and is registered with the family's KernelRegistry on first use, so we
@@ -29,6 +30,7 @@ struct GlpProjectMhcParams {
     hidden: u32,
     per_stream_directions: u32,
     alpha: f32,
+    keep_norm: u32,
 }
 
 #[repr(C)]
@@ -38,6 +40,7 @@ struct GlpProjectParams {
     n: u32,
     alpha: f32,
     d_norm_sq: f32,
+    keep_norm: u32,
 }
 
 /// Apply one layer's GLP direction to the activation buffer `hidden`
@@ -73,7 +76,7 @@ pub fn apply_layer_gpu_mhc(
     hc: u32,
     hidden: u32,
 ) -> Result<()> {
-    if mode != GlpMode::Project {
+    if !mode.projects() {
         anyhow::bail!("GLP mHC apply supports project mode only (add is untested on HC state)");
     }
     let dir_width = direction.shape().first().copied().unwrap_or(0) as u32;
@@ -122,6 +125,7 @@ pub fn apply_layer_gpu_mhc(
         hidden,
         per_stream_directions: per_stream,
         alpha,
+        keep_norm: (mode == GlpMode::ProjectKeepNorm).into(),
     };
     let pipeline = registry
         .get_pipeline("glp_project_mhc_f32", device.metal_device())
@@ -194,11 +198,13 @@ pub fn apply_layer_gpu_mhc_in_session(
     registry: &mut KernelRegistry,
     state: &MlxBuffer,
     direction: &MlxBuffer,
+    mode: GlpMode,
     alpha: f32,
     rows: u32,
     hc: u32,
     hidden: u32,
 ) -> Result<()> {
+    anyhow::ensure!(mode.projects(), "GLP on four streams is a projection");
     let values = session_direction(state, direction, rows, hc, hidden)?;
     let per_stream = (values.len() != hidden as usize) as u32;
     // A shared direction needs just one norm (the shader reads index zero).
@@ -228,6 +234,7 @@ pub fn apply_layer_gpu_mhc_in_session(
         hidden,
         per_stream_directions: per_stream,
         alpha,
+        keep_norm: (mode == GlpMode::ProjectKeepNorm).into(),
     };
     let pipeline = registry
         .get_pipeline("glp_project_mhc_f32", device.metal_device())
@@ -286,7 +293,7 @@ pub fn encode_layer_gpu(
 ) -> Result<()> {
     let values = session_direction(state, direction, rows, 1, hidden)?;
     match mode {
-        GlpMode::Project => {
+        GlpMode::Project | GlpMode::ProjectKeepNorm => {
             let d_norm_sq: f32 = values.iter().map(|x| x * x).sum();
             anyhow::ensure!(
                 d_norm_sq.is_finite() && d_norm_sq > f32::EPSILON,
@@ -298,6 +305,7 @@ pub fn encode_layer_gpu(
                 n: hidden,
                 alpha,
                 d_norm_sq,
+                keep_norm: (mode == GlpMode::ProjectKeepNorm).into(),
             };
             let pipeline = registry
                 .get_pipeline("glp_project_f32", device.metal_device())

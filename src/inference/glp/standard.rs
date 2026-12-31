@@ -126,6 +126,8 @@ pub struct StandardGlp {
     pub dir_scales: Vec<f32>,
     pub layer_scales: BTreeMap<u32, f32>,
     pub clamp: Clamp,
+    /// Give every projected token the length it had before.
+    pub keep_norm: bool,
     /// None is intentionally unresolved without model hidden size/copy count.
     /// Legacy H-wide v1–v3 files on multi-copy targets default to mean at bind.
     pub stream_convention: Option<Stream>,
@@ -176,7 +178,7 @@ impl StandardGlp {
             .map(|(key, value)| serde_json::json!({"layer": key.layer, "direction": key.direction, "value": value}))
             .collect::<Vec<_>>()
         };
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "schema": "hf2q.glp.standard-inspection.v1", "format": "upstream", "gguf_version": 3,
             "specification": SPECIFICATION, "spec_version": self.spec_version, "legacy": self.legacy,
             "mode": self.mode, "hook": self.hook, "derived_at": self.derived_at,
@@ -191,7 +193,12 @@ impl StandardGlp {
             "content_digest_verified": self.declared_content_sha256.is_some(), "probe_sha256": self.probe_sha256,
             "file_sha256": self.file_sha256, "policy_sha256": self.policy_sha256,
             "provenance": self.provenance, "warnings": self.warnings, "warning_codes": self.warning_codes,
-        })
+        });
+        // Only where it is on: the digest of every other policy stays what it was.
+        if self.keep_norm {
+            report["preserve_norm"] = serde_json::json!(true);
+        }
+        report
     }
 
     pub(super) fn seal_policy(&mut self) {

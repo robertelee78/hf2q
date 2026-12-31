@@ -223,7 +223,7 @@ impl BoundGlp {
             // baked-in scale of a legacy control vector; alpha (default 1.0
             // for files without glp.alpha_default) scales it at apply time.
             let normalized: Vec<f32> = match vector.mode {
-                GlpMode::Project => unit_direction(*layer, direction)?.collect(),
+                GlpMode::Project | GlpMode::ProjectKeepNorm => unit_direction(*layer, direction)?.collect(),
                 GlpMode::Add => direction.clone(),
             };
             let byte_len = std::mem::size_of_val(normalized.as_slice());

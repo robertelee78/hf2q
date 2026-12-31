@@ -264,7 +264,7 @@ impl Family {
             "GLP target geometry disagrees with the locked family"
         );
         let site = vector.hook_point;
-        fits(self.permissions.contains(&(site, vector.mode, coords.layout, coords.index)), || {
+        fits(self.permissions.contains(&(site, vector.mode.plain(), coords.layout, coords.index)), || {
             format!(
                 "hf2q does not steer {} at {} with {:?}, {:?} directions per {:?}",
                 self.architecture, site.as_str(), vector.mode, coords.layout, coords.index
@@ -312,7 +312,7 @@ impl Family {
 /// particular DeepSeek's dense writer accepts add; its mHC residual does not.
 fn legacy(target: &Target<'_>, vector: &GlpVector, dose: Option<f32>) -> Result<f32> {
     const BOTH: &[GlpHookPoint] = &[Residual, Writer];
-    let (hooks, site) = match (target.architecture, target.residual_streams, vector.mode) {
+    let (hooks, site) = match (target.architecture, target.residual_streams, vector.mode.plain()) {
         ("qwen35" | "qwen35moe", 1, Add | Project) => (BOTH, GlpResidualSite::Dense),
         ("gemma4", 1, Add | Project) => (&[Residual][..], GlpResidualSite::Dense),
         ("deepseek4", 4, Add | Project) => (BOTH, GlpResidualSite::MhcStreams { hc: 4 }),
@@ -404,7 +404,7 @@ impl Envelope {
         let hidden = target.hidden as usize;
         for (key, values) in &vector.layers {
             ensure!(values.iter().all(|x| x.is_finite()), "non-finite GLP direction {key}");
-            if vector.mode == Project {
+            if vector.mode.projects() {
                 // Preserve the legacy whole-direction norm check. Extended
                 // projections must have a nonzero direction in each slice.
                 let stride = if coordinates.is_some() { hidden } else { vector.width };

@@ -23,7 +23,7 @@ impl Plan {
                 .is_some_and(|c| c.architecture == "inkling2_loop"),
             "expected a bound Inkling GLP envelope"
         );
-        if envelope.vector().mode == GlpMode::Project {
+        if envelope.vector().mode.projects() {
             for (key, direction) in &envelope.vector().layers {
                 let norm: f32 = direction.iter().map(|x| x * x).sum();
                 ensure!(
@@ -73,7 +73,8 @@ impl Plan {
                     dose: Dose {
                         alpha: self.envelope.alpha(),
                         norm: direction.iter().map(|x| x * x).sum(),
-                        project: (vector.mode == GlpMode::Project).into(),
+                        project: vector.mode.projects().into(),
+                        keep_norm: (vector.mode == GlpMode::ProjectKeepNorm).into(),
                         writer: (vector.hook_point == GlpHookPoint::FfnOutPreResidual).into(),
                     },
                     direction: upload(d, DType::F32, &[WIDTH], direction)?,
@@ -92,6 +93,8 @@ pub(super) struct Dose {
     norm: f32,
     /// Remove the component along the direction, or else add it.
     project: u32,
+    /// Then give the row its old length back.
+    keep_norm: u32,
     /// Steer the experts' contribution before the residual is added.
     writer: u32,
 }
