@@ -116,7 +116,7 @@ impl Draft {
             .map(|(_, count)| model.reader.prefetch_decode(&model.hashes[..count]));
         // Never short circuit a wait: queue ordering does not report the
         // status of earlier commands. No predictions escape a failed step.
-        let tail = session.finish();
+        let tail = finish_step(session, true);
         let mut status = Ok(());
         for command in commands {
             status = status.and(drain_prefix(command));

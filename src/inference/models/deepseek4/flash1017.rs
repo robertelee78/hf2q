@@ -63,8 +63,10 @@ const SPAN: usize = 256;
 fn decode_cut(layers: usize) -> bool {
     matches!(layers, 2 | 5 | 12 | 24)
 }
-/// Longer than the scores of a written token take, which is under 1 ms.
-const SCORES: std::time::Duration = std::time::Duration::from_millis(3);
+/// macOS slows down a CPU that sleeps through a step. The work before the next
+/// step then takes two to three times as long, and the GPU waits for it. So the
+/// thread stays awake for the end of a step that writes text, at most this long.
+const AWAKE: std::time::Duration = std::time::Duration::from_millis(60);
 
 // The most rows one writing graph holds: a lane checks at most its pending
 // token and five guesses, and lanes share a graph only up to this many rows.
@@ -856,7 +858,7 @@ impl Flash1017 {
             // Read this token's scores while the GPU goes on with the next.
             let scores = first.pop().context("missing scores command")?;
             drain_prefix(first)?;
-            scores.watch_until_completed(SCORES)?;
+            scores.watch_until_completed(AWAKE)?;
             scores.accumulate_gpu_busy();
             // Send layer one for the likely token before sampling.
             let likely = [ahead.token()?];
@@ -872,7 +874,7 @@ impl Flash1017 {
         } else {
             // A failed gather still owns the first command. Drain all
             // submitted work before the poisoned append can be restored.
-            let body = finish_layers(session, prefix);
+            let body = finish_layers(session, prefix, overlap_decode);
             drain_prefix(first)?;
             body?;
         }
@@ -891,12 +893,23 @@ impl Flash1017 {
 fn finish_layers(
     session: GraphSession<'_>,
     prefix: Option<mlx_native::CommandEncoder>,
+    writing: bool,
 ) -> Result<()> {
     // Drain even a partially encoded tail before rollback. Same-queue
     // ordering covers dependencies, not the earlier command's status.
-    let tail = session.finish();
+    let tail = finish_step(session, writing);
     drain_prefix(prefix)?;
     tail?;
+    Ok(())
+}
+
+fn finish_step(session: GraphSession<'_>, writing: bool) -> Result<()> {
+    if !writing {
+        return Ok(session.finish()?);
+    }
+    let step = session.commit();
+    step.watch_until_completed(AWAKE)?;
+    step.accumulate_gpu_busy();
     Ok(())
 }
 

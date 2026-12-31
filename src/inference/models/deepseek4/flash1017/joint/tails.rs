@@ -243,7 +243,7 @@ impl Tails {
         encoded: Result<()>,
     ) -> Result<()> {
         let mut status = if encoded.is_ok() {
-            finish_layers(session, prefix)
+            finish_layers(session, prefix, true)
         } else {
             // Never submit an incomplete command. Its predecessors are
             // already in flight and must end before their buffers go.

@@ -1014,7 +1014,10 @@ impl Flash1017 {
         } else {
             // Drain the original layer-zero command even if the second
             // submission or its tail failed. No append can settle before both.
-            let body = finish_layers(session, prefix);
+            let writing = lanes
+                .iter()
+                .all(|lane| lane.step == Step::All && lane.tokens.len() <= WRITING_ROWS);
+            let body = finish_layers(session, prefix, writing);
             drain_prefix(first)?;
             body?;
             encoded?;

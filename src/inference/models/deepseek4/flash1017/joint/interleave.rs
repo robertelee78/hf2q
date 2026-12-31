@@ -423,7 +423,7 @@ impl Flash1017 {
             }
             Ok(())
         })();
-        finish_layers(session, prefix)?;
+        finish_layers(session, prefix, false)?;
         encoded?;
         ensure!(
             head.invalid.as_slice::<u32>()?[0] == 0,
