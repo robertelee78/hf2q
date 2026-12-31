@@ -26,10 +26,10 @@ impl Waiting {
         }
     }
 
-    /// The client left before the request got a slot.
-    pub(crate) fn cancel(&self) {
+    /// It ended without a slot: the client left, or the answer was at hand.
+    pub(crate) fn finish(&self, outcome: &'static str) {
         if !self.left.swap(true, Ordering::AcqRel) {
-            publish(Event::Finished { key: self.key, outcome: "cancelled" });
+            publish(Event::Finished { key: self.key, outcome });
         }
     }
 }

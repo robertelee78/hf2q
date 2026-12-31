@@ -55,7 +55,7 @@ fn projector(path: Option<&Path>, automatic: bool, context: usize) -> Result<Opt
     match load() {
         Ok(file) => Ok(Some(file)),
         Err(error) if automatic => {
-            tracing::warn!("Inkling projector unavailable; serving text-only: {error:#}");
+            tracing::warn!("Images: off; {error:#}");
             Ok(None)
         }
         Err(error) => Err(error),
@@ -63,7 +63,7 @@ fn projector(path: Option<&Path>, automatic: bool, context: usize) -> Result<Opt
 }
 
 fn report_companions(projector: &str) {
-    tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Inkling companions: projector={projector}");
+    tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Images: {projector}");
 }
 
 struct TokenCount(usize);
@@ -129,7 +129,7 @@ fn geometry_line(
             "macOS lets the GPU use"
         };
         format!(
-            " Reduced from {requested_slots} slots with {} tokens each, which need more memory than {why}.",
+            ". Reduced from {requested_slots} slots with {} tokens each, which need more memory than {why}.",
             TokenCount(requested_context)
         )
     });
@@ -150,8 +150,7 @@ fn geometry_line(
         ""
     };
     format!(
-        "Inkling: {slots} slots with {} tokens each, using {:.1} of {:.1} GB.{reduced}{advice}{companion}",
-        TokenCount(*capacity),
+        "Memory: {:.1} GB reserved of {:.1} GB available{reduced}{advice}{companion}",
         *total_bytes as f64 / 1_000_000_000.0,
         budget as f64 / 1_000_000_000.0,
     )
@@ -252,6 +251,8 @@ pub(crate) fn info_public(
         projector.as_ref(),
         automatic_projector,
     )?;
+    let offer = crate::serve::speed_line::offer(false, Some(geometry.capacity), geometry.slots as u32);
+    println!("Context: {offer}");
     println!("{}", geometry_line(&geometry, context, slots));
     if let Some(found) = found_drafter {
         if let Some(reason) = &geometry.drafter_constraint {
@@ -370,8 +371,8 @@ pub(crate) fn serve_public(
     if !companion_warning && !geometry.projector_dropped {
         let name = projector_path
             .filter(|_| tower.is_some())
-            .and_then(|path| path.file_name()?.to_str());
-        report_companions(name.unwrap_or("unavailable"));
+            .map(|path| format!("on; {}", path.display()));
+        report_companions(name.as_deref().unwrap_or("off; no projector (mmproj) file next to the model"));
     }
     let mut model = model(&file, path, tower.is_some());
     if let Some(alias) = launch_alias {
@@ -521,7 +522,7 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
         match crate::serve::managed_artifacts::resolve_local_path_projector(&args.model) {
             Ok(path) => args.mmproj = path,
             Err(error) => {
-                tracing::warn!("Inkling projector unavailable; serving text-only: {error:#}");
+                tracing::warn!("Images: off; {error:#}");
                 companion_warning = true;
             }
         }

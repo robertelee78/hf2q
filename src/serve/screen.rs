@@ -52,7 +52,7 @@ impl Screen {
     pub(super) async fn listening(
         mut self,
         listener: &tokio::net::TcpListener,
-        live: Option<Live>,
+        live: Live,
     ) -> Result<Serving> {
         let address = listener.local_addr().context("reading bound hf2q HTTP address")?;
         tracing::info!(addr = %address, "hf2q HTTP server listening");
@@ -81,22 +81,25 @@ impl Screen {
         if let Some(mut logs) = self.logs.take() {
             let _ = logs.finish();
         }
-        if let Some(live) = live.as_ref().filter(|_| !self.quiet && self.text_logs) {
-            eprintln!("\n{}\n{}\nReady: {endpoint}/v1  ·  started in {}s\n",
+        if !self.quiet && self.text_logs {
+            let text = format!("\n{}\n{}\nReady: {endpoint}/v1  ·  started in {}s\n\n",
                 live.model, live.offer, self.started.elapsed().as_secs());
-        }
-        let live = match live {
-            Some(Live { model, family, offer }) => {
-                match operator_ui::start(self.mode, self.text_logs, model, family, endpoint, offer) {
-                    Ok(live) => live,
-                    Err(error) if self.mode == cli::OperatorUiArg::Auto => {
-                        tracing::warn!(%error, "automatic operator dashboard unavailable; plain HTTP serving continues");
-                        None
-                    }
-                    Err(error) => return Err(error),
-                }
+            // Nobody has to read this for the server to run.
+            let writer = std::thread::spawn(move || {
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
+            });
+            let started = std::time::Instant::now();
+            while !writer.is_finished() && started.elapsed() < std::time::Duration::from_millis(250) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
-            None => None,
+        }
+        let Live { model, family, offer } = live;
+        let live = match operator_ui::start(self.mode, self.text_logs, model, family, endpoint, offer) {
+            Err(error) if self.mode == cli::OperatorUiArg::Auto => {
+                tracing::warn!(%error, "the live screen is not available");
+                None
+            }
+            live => live?,
         };
         Ok(Serving { _live: live, _discovery: discovery })
     }

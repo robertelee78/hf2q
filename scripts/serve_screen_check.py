@@ -56,7 +56,7 @@ def watch(jobs):
     while any(thread.is_alive() for thread in threads):
         now = screen()
         for phase in best:
-            if len(re.findall(rf'^s\d+ +{phase}', now, re.M)) >= max(1, len(re.findall(rf'^s\d+ +{phase}', best[phase], re.M))):
+            if len(re.findall(rf'^[rs]\d+ +{phase}', now, re.M)) >= max(1, len(re.findall(rf'^[rs]\d+ +{phase}', best[phase], re.M))):
                 best[phase] = now
         time.sleep(.05)
     return best

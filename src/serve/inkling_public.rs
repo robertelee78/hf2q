@@ -169,7 +169,7 @@ pub(super) fn serve(
                 family: "inkling2_loop".into(),
                 offer: super::speed_line::offer(drafting, Some(context), slots),
             };
-            serving = Some(rt.block_on(screen.listening(listener, Some(live)))?);
+            serving = Some(rt.block_on(screen.listening(listener, live))?);
             Ok(())
         },
     )

@@ -303,7 +303,8 @@ where
         event: &tracing::Event<'_>,
     ) -> std::fmt::Result {
         use tracing_subscriber::fmt::FormatFields;
-        match *event.metadata().level() {
+        let level = event.metadata().level();
+        match *level {
             tracing::Level::ERROR => writer.write_str("error: ")?,
             tracing::Level::WARN => writer.write_str("warning: ")?,
             _ => {}

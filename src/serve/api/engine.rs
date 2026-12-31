@@ -435,6 +435,12 @@ impl SamplingParams {
         self.waiting = crate::serve::operator_ui::Waiting::begin(prompt_tokens, self.max_tokens);
     }
 
+    fn ended_waiting(&self, outcome: &'static str) {
+        if let Some(waiting) = &self.waiting {
+            waiting.finish(outcome);
+        }
+    }
+
     pub(crate) fn left_queue(&self) {
         if let Some(waiting) = &self.waiting {
             waiting.leave();
@@ -13409,7 +13415,8 @@ fn admit_gemma4_slot_routed(
         }
     }
     if reply.client_closed() {
-        reply.record_client_cancellation();
+        params.ended_waiting("cancelled");
+            reply.record_client_cancellation();
         slot_fire_done(
             reply,
             Err(anyhow::anyhow!(
@@ -15056,6 +15063,7 @@ fn admit_gemma4_slots_batched(
         Vec::with_capacity(requests.len());
     for (prompt_tokens, params, reply) in requests {
         if reply.client_closed() {
+            params.ended_waiting("cancelled");
             reply.record_client_cancellation();
             slot_fire_done(
                 reply,
@@ -15136,6 +15144,7 @@ fn admit_gemma4_slots_batched(
     let mut live_admitted = Vec::with_capacity(admitted.len());
     for (handle, prompt_tokens, params, reply) in admitted {
         if reply.client_closed() {
+            params.ended_waiting("cancelled");
             reply.record_client_cancellation();
             scheduler.record_slot_high_water(handle, 0);
             scheduler.release(handle);
@@ -17844,9 +17853,7 @@ fn qwen35_request_has_response_cache_hit(request: &Request, prompt_caches: &[Pro
 /// is shared by every SlotAware family even though only Qwen currently owns a
 /// deterministic terminal-response cache.
 fn cancel_waiting(params: &SamplingParams) -> Option<Request> {
-    if let Some(waiting) = &params.waiting {
-        waiting.cancel();
-    }
+    params.ended_waiting("cancelled");
     None
 }
 
@@ -19396,6 +19403,7 @@ fn admit_qwen35_slot(
         .find_map(|cache| cache.lookup(&prompt_tokens, &params))
     {
         reply.accept_stream_admission();
+        params.ended_waiting("complete");
         replay_slot_prompt_cache(reply, result);
         return None;
     }

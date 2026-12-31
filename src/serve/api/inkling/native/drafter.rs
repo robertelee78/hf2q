@@ -66,7 +66,7 @@ pub(super) fn prepare<'a>(
     let requested = policy::parse_policy(raw.as_deref()).map_err(anyhow::Error::msg)?;
     let required = requested == policy::PolicyRequest::Required;
     if requested == policy::PolicyRequest::Off {
-        tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Inkling drafter: off ({})", policy::DFLASH2_ENV);
+        tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Drafting: off, {} says so", policy::DFLASH2_ENV);
         return Ok((preflight, None));
     }
     let selected = match std::env::var_os(policy::DFLASH2_WEIGHTS_ENV) {
@@ -94,14 +94,14 @@ pub(super) fn prepare<'a>(
                 !required,
                 "Inkling required drafter: no compatible companion beside the model"
             );
-            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Inkling writes without a drafter: no compatible companion beside the model");
+            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Drafting: off; no drafter for this model next to it");
             return Ok((preflight, None));
         }
         Err(error) => {
             if required {
                 return Err(error).context("Inkling required drafter");
             }
-            tracing::warn!( "Inkling writes without a drafter: {error:#}");
+            tracing::warn!( "Drafting: off; {error:#}");
             return Ok((preflight, None));
         }
     };
@@ -114,7 +114,7 @@ pub(super) fn prepare<'a>(
                     .with_context(|| format!("Inkling required drafter {}", found.path.display()));
             }
             tracing::warn!(
-                "Inkling writes without a drafter: {}: {error:#}",
+                "Drafting: off; {}: {error:#}",
                 found.path.display()
             );
             Ok((
@@ -135,7 +135,7 @@ pub(super) fn attach(
     };
     if geometry.drafter_dropped {
         tracing::warn!(
-            "Inkling writes without a drafter: {}",
+            "Drafting: off; {}",
             geometry
                 .drafter_constraint
                 .as_deref()
@@ -145,7 +145,7 @@ pub(super) fn attach(
     }
     match Target::attach_drafter(targets, &found.file) {
         Ok(()) => {
-            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Inkling drafter: {}", found.path.display());
+            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Drafting: on; {}", found.path.display());
             Ok(true)
         }
         Err(error) => {
@@ -154,7 +154,7 @@ pub(super) fn attach(
                     .with_context(|| format!("Inkling required drafter {}", found.path.display()));
             }
             tracing::warn!(
-                "Inkling writes without a drafter: {}: {error:#}",
+                "Drafting: off; {}: {error:#}",
                 found.path.display()
             );
             Ok(false)

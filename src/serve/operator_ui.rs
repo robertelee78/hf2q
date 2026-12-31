@@ -793,7 +793,8 @@ fn render_loop(
 fn apply_lifecycle_event(state: &mut LifecycleState, event: Event) {
     match event {
         Event::LeftQueue { key } => {
-            if state.requests.remove(&key).is_some() {
+            if state.requests.get(&key).is_some_and(|request| request.finished_at.is_none()) {
+                state.requests.remove(&key);
                 state.totals.admitted -= 1;
             }
         }

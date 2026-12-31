@@ -99,6 +99,14 @@ fn kernels(routes: &[RouteAudit]) -> String {
     }
 }
 
+/// For the start of `serve`: which kernels are off and why is in `hf2q info`.
+pub(super) fn brief(text: &str) -> String {
+    match text.split_once("some fast kernels are off (") {
+        Some((head, _)) => format!("{head}some fast kernels are off for this file; `hf2q info` says why"),
+        None => text.to_owned(),
+    }
+}
+
 /// What a user gets, for the ready screen.
 pub(super) fn offer(drafting: bool, context: Option<usize>, slots: u32) -> String {
     let mut parts = Vec::new();

@@ -4019,7 +4019,7 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
     tracing::info!(
         target: crate::inference::models::route_default::AUDIT_TARGET,
         "Speed: {}",
-        speed_line::text(&info.arch_str, &selection, &info.default_routes)
+        speed_line::brief(&speed_line::text(&info.arch_str, &selection, &info.default_routes))
     );
     Ok(engine.with_route_decision(selection.published(), selection.commitment))
 }
@@ -5127,7 +5127,7 @@ pub fn cmd_serve(
         {
             let companion_warning = automatic_projector_fallback.is_some();
             if let Some((error, _)) = automatic_projector_fallback.take() {
-                eprintln!("Inkling projector unavailable; serving text-only: {error:#}");
+                tracing::warn!("Images: off; {error:#}");
             }
             return inkling_public::serve(
                 &args,
@@ -6164,7 +6164,6 @@ pub fn cmd_serve(
         .build()
         .context("building tokio runtime")?;
 
-    let operator_ui_mode = args.operator_ui;
 
     drop(load_progress_observer);
     rt.block_on(async move {
@@ -6216,12 +6215,10 @@ pub fn cmd_serve(
                     engine.max_slots(),
                 ),
             })
-            .or_else(|| {
-                matches!(operator_ui_mode, cli::OperatorUiArg::Dashboard).then(|| screen::Live {
-                    model: "no model preloaded".into(),
-                    family: "none".into(),
-                    offer: "models load on their first request".into(),
-                })
+            .unwrap_or_else(|| screen::Live {
+                model: "no model loaded yet".into(),
+                family: "hf2q".into(),
+                offer: "models load on their first request".into(),
             });
         let serving = screen
             .listening(&listener, live)

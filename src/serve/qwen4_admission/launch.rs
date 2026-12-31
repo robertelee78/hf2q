@@ -141,7 +141,7 @@ pub(in crate::serve) fn serve(
             chat.publish_ready(address.port())?;
         }
         screen
-            .listening(listener, Some(live))
+            .listening(listener, live)
             .await
     })
 }
