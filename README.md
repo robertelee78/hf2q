@@ -825,24 +825,30 @@ the smallest build that ISTA-DASLab publishes.
 hf2q serve ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_S
 ```
 
-- **Disk:** 222 GB: the model (104 GB), its n-gram table (111 GB) and its draft
-  model (8.5 GB). hf2q finds all three in the same repository. The table stays
+- **Disk:** 224 GB: the model (104 GB), its n-gram table (111 GB), its draft
+  model (8.5 GB) and its image part. hf2q finds them in the
+  [same repository](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/tree/02631ea947c2548e52b520d72a8fe63d43804bf5). The table stays
   on the disk, so keep it on an SSD. No macOS memory setting has to be changed.
   Close other large programs: the model takes most of the memory.
-- **Drafting is on:** it writes faster and does not change the answers.
-- **Agents:** one conversation runs at a time, up to 131,072 tokens long.
-  Several agents work, but they take turns. `--ctx 262144` allows longer
-  conversations, without drafting.
-- **`--glp`** works. Images do not fit in the memory of this Mac.
-- **Speed:** it writes about 40 tokens per second in a chat and 50 in a coding
-  agent. The first word of a new 61,000-token prompt comes after 45 to 49
-  seconds, that of a follow-up in the same conversation after 1 to 2 seconds.
-- **Accuracy:** hf2q computes this file as exactly as llama.cpp does: the
-  average distance from the exact result over 4,513 answer tokens is 0.00028,
-  llama.cpp's is 0.00033 (KL divergence,
-  [#646](https://github.com/robertelee78/hf2q/issues/646)). The small file
-  itself costs some quality: its publisher measured 92.8 points on average in
-  three benchmarks, against 93.8 for the original model
+- **Drafting is on** by default from version 0.1.41.
+- **Agents:** one conversation runs at a time, up to 262,144 tokens long.
+  Several agents work, but they take turns, so a follow-up can wait for
+  another agent's answer. With `HF2Q_DEEPSEEK41_SPECULATION=off` hf2q does not
+  draft and runs four conversations at once, up to 131,072 tokens long.
+- **`--glp`** works. Images need up to 1.6 GiB more free memory than hf2q finds
+  on this Mac, so they are off
+  ([#647](https://github.com/robertelee78/hf2q/issues/647)).
+- **Speed** with drafting: it reads new prompts of 5,000 and 39,000 tokens at
+  about 1,370 and 1,490 tokens per second, and writes 49 to 58 tokens per second
+  (41 to 46 without drafting). In that conversation of 39,000 tokens a follow-up
+  gets its first word after 0.5 seconds
+  ([#646](https://github.com/robertelee78/hf2q/issues/646)).
+- **Accuracy:** over 4,513 answer tokens hf2q's average distance from the exact
+  result for this file is 0.00029 and the largest 0.072; llama.cpp's are 0.00033
+  and 0.128 (KL divergence,
+  [#646](https://github.com/robertelee78/hf2q/issues/646)). Separately from
+  that, the small file costs some quality: its publisher measured 92.8 points on
+  average in three benchmarks, against 93.8 for the original model
   ([model card](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)).
 
 DeepSeek-V4.1-Flash-1214 can return multiple tool calls in one response when
