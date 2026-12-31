@@ -55,31 +55,18 @@ impl<'a> Encode<'a, '_> {
             &[x, qa_norm, kv_norm, phases, self.invalid],
             &[&raw, &qr, &q, &window, self.invalid],
         );
-        // Q-B is independent of the selector. Leave its last write open
-        // only where project_after_index will publish both together.
+        // Q-B is independent of the selector and fits beside it, however long
+        // the prefix is: a selection keeps few SIMD groups busy.
         let route = self.cfg.layer_plans[layer];
         let deferred = match route {
             LayerPlan::Flash1017 {
                 attention: Some(plan),
                 ..
-            } if plan.index == Source::Produce => {
-                // A short prefix is ranked by one group a row, or by passes
-                // that begin with a few: Q-B fits beside either.
-                let width = (self.start + self.rows) / route.ratio() as usize;
-                let reuse = matches!(plan.candidates, Some(Source::Reuse(_)));
-                let short = if reuse {
-                    !self.candidate_gather(width)
-                } else {
-                    width < 16_384
-                };
-                match self.rows {
-                    1 => mlx_native::tuned_m5(&self.device.name()),
-                    // Verified rows are packed on a tuned M5 only. Up to
-                    // four also defer beside the gathered selection.
-                    2..=6 => short || (reuse && self.rows <= 4),
-                    _ => false,
-                }
-            }
+            } if plan.index == Source::Produce => match self.rows {
+                1 => mlx_native::tuned_m5(&self.device.name()),
+                // Verified rows are packed on a tuned M5 only.
+                rows => rows <= 6,
+            },
             _ => false,
         } && !self.session.encoder_mut().is_capturing();
         query::dispatch_ordered(

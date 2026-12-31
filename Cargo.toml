@@ -214,7 +214,7 @@ thiserror = "2"
 # Inkling requires ordered controller projections, NVFP4/MXFP8 expert panels,
 # fused NVFP4 SwiGLU packing, single-row FFN commit, prompt attention and mix
 # validation, and lossless BF16 head, Q/gate and output banks.
-mlx-native = "=0.29.61"
+mlx-native = "=0.29.62"
 # Reproduce the served Flash-1017 f32 rotary reduction, including expf rounding.
 libm = "=0.2.16"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
