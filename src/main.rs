@@ -8,6 +8,21 @@
 //!   2 = quality threshold exceeded
 //!   3 = input/validation error
 
+/// For the whole program: while the live screen of `serve` is on, a line that
+/// some code prints goes to the log, never over the screen.
+macro_rules! eprintln {
+    () => {
+        eprintln!("")
+    };
+    ($($line:tt)*) => {
+        if $crate::serve::operator_ui::on_screen() {
+            tracing::debug!("{}", format!($($line)*));
+        } else {
+            std::eprintln!($($line)*);
+        }
+    };
+}
+
 pub mod arch;
 pub mod backends;
 mod calibrate;

@@ -473,7 +473,7 @@ where
                 } else {
                     0
                 };
-                eprintln!(
+                tracing::debug!(
                     "[hf2q lcp] empirical: budget={budget_mb} MB / \
                      first_entry={entry_mb} MB → admits ≈{admits} entries"
                 );
