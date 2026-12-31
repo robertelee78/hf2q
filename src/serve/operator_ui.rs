@@ -44,6 +44,7 @@ const STRUCTURED_PROGRESS_MESSAGES: &[&str] = &[
 ];
 
 static EVENT_SINK: Mutex<Option<Arc<EventPublisher>>> = Mutex::new(None);
+static ON_SCREEN: AtomicBool = AtomicBool::new(false);
 static EVENT_SINK_STOPPING: AtomicBool = AtomicBool::new(false);
 static STARTUP_LOG_SINK: Mutex<Option<StartupLogBuffer>> = Mutex::new(None);
 /// Sticky engine-failure reason. Dashboard events are best-effort
@@ -354,6 +355,7 @@ impl Drop for OperatorUiGuard {
         if let Ok(mut sink) = EVENT_SINK.lock() {
             *sink = None;
         }
+        ON_SCREEN.store(false, Ordering::Release);
         EVENT_SINK_STOPPING.store(false, Ordering::Release);
     }
 }
@@ -471,6 +473,7 @@ pub(crate) fn start(
         lifecycle: Mutex::new(LifecycleState::default()),
     });
     *sink = Some(publisher.clone());
+    ON_SCREEN.store(true, Ordering::Release);
     EVENT_SINK_STOPPING.store(false, Ordering::Release);
     drop(sink);
     let thread = match std::thread::Builder::new()
@@ -482,6 +485,7 @@ pub(crate) fn start(
             if let Ok(mut sink) = EVENT_SINK.lock() {
                 *sink = None;
             }
+            ON_SCREEN.store(false, Ordering::Release);
             return Err(error).context("spawn hf2q operator dashboard");
         }
     };
@@ -489,6 +493,11 @@ pub(crate) fn start(
         sender: Some(sender),
         thread: Some(thread),
     }))
+}
+
+/// Whether the live screen has the terminal.
+pub(crate) fn on_screen() -> bool {
+    ON_SCREEN.load(Ordering::Acquire)
 }
 
 pub(crate) fn validate_mode(mode: OperatorUiArg, text_logs: bool) -> Result<()> {
