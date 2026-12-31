@@ -62,7 +62,6 @@ pub(in crate::serve) fn serve(
         !matches!(args.overflow_policy, Some(cli::OverflowPolicyArg::TruncateLeft)),
         "Qwen4 does not support --overflow-policy truncate-left"
     );
-    ensure!(server.port > 0, "Qwen4 requires a nonzero port");
     let (mut config, fixed) = resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
     config.config_path.clone_from(&args.config);
     config.tokenizer_path.clone_from(&args.tokenizer);
