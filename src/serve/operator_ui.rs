@@ -17,6 +17,7 @@ use tracing_subscriber::fmt::MakeWriter;
 
 use crate::cli::OperatorUiArg;
 
+pub(crate) mod activity;
 mod render;
 use render::{draw, enter_terminal, restore_terminal};
 

@@ -739,6 +739,15 @@ pub(crate) fn observe_load(observer: impl Fn(StartupEvent) + 'static) -> LoadObs
     LoadObserver { previous }
 }
 
+/// What a load on another thread reported.
+pub(crate) fn forward(event: StartupEvent) {
+    LOAD_OBSERVER.with(|observer| {
+        if let Some(observer) = observer.borrow().as_ref() {
+            observer(event);
+        }
+    });
+}
+
 pub(crate) fn load_stage(stage: LoadStage) {
     load_tensors(stage, 0, None);
 }

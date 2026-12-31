@@ -12,7 +12,11 @@ use crate::{
         glp::flash1017::AdmittedStandard,
         models::qwen4exp::{cache::Token, forward::{self, EMITTED, PROPOSALS}, ple},
     },
-    serve::{api::state::ServerConfig, qwen4_admission::Runtime},
+    serve::{
+        api::state::ServerConfig,
+        qwen4_admission::Runtime,
+        startup_progress::{load_stage, LoadStage, StartupEvent},
+    },
 };
 use anyhow::{ensure, Context, Result};
 use mlx_native::MlxDevice;
@@ -65,6 +69,7 @@ impl<'d> Lane<'d> {
             .table
             .load(charge.placement, charge.envelope, Some(device), shutdown)?;
         ensure!(table.charge() == charge, "Qwen4 reader charge changed");
+        load_stage(LoadStage::ModelLoad);
         let mut graph = source.load(device, runtime.weights)?;
         ensure!(
             graph.weight_bytes() == runtime.weights,
@@ -82,6 +87,7 @@ impl<'d> Lane<'d> {
             pending: runtime.pending,
             copies: source.files().drafting(),
         };
+        load_stage(LoadStage::KernelWarmup);
         lane.warm(runtime.context, shutdown)
             .context("the first Qwen4 windows failed on this GPU")?;
         Ok(lane)
@@ -142,6 +148,11 @@ impl<'d> Lane<'d> {
     }
 }
 
+pub(super) enum Loading {
+    Event(StartupEvent),
+    Ready(Loaded),
+}
+
 /// What the server may say about a model once it is loaded.
 pub(super) struct Loaded {
     pub peak: u64,
@@ -161,7 +172,7 @@ pub(super) fn run(
     runtime: Runtime,
     vocab: &Vocabulary,
     jobs: mpsc::Receiver<Job>,
-    ready: SyncSender<Loaded>,
+    ready: SyncSender<Loading>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let device = MlxDevice::new()?;
@@ -170,7 +181,7 @@ pub(super) fn run(
     vocab.written.clear();
     lane.conversations.saved(&runtime, |rows| vocab.learn(rows, 0));
     ready
-        .send(Loaded { peak: runtime.peak, glp: runtime.glp.as_ref().map(steering) })
+        .send(Loading::Ready(Loaded { peak: runtime.peak, glp: runtime.glp.as_ref().map(steering) }))
         .context("Qwen4 launch abandoned")?;
     let result = super::schedule::run(&mut lane, runtime.slots, jobs, &shutdown);
     lane.conversations.save(true);
@@ -206,6 +217,7 @@ pub(in crate::serve) fn generate(
         vocab: vocab.clone(),
         tx,
         metrics: Default::default(),
+        ui: Default::default(),
         start: Instant::now(),
         timeout: 0,
         shutdown: shutdown.clone(),

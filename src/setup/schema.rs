@@ -288,14 +288,15 @@ fn retire_serve_behavior_keys(mut document: toml::Value) -> toml::Value {
     else {
         return document;
     };
-    for (key, flag) in RETIRED_SERVE_KEYS {
-        if let Some(value) = serve.remove(key) {
-            eprintln!(
-                "warning: config.toml `serve.{key} = {value}` is retired and ignored \
-                 (ADR-062 D1); serving uses the family built-in, and \
-                 `hf2q serve {flag}` remains the explicit override"
-            );
-        }
+    let unused: Vec<_> =
+        RETIRED_SERVE_KEYS.into_iter().filter(|(key, _)| serve.remove(*key).is_some()).collect();
+    if !unused.is_empty() {
+        let (keys, flags): (Vec<_>, Vec<_>) = unused.into_iter().unzip();
+        eprintln!(
+            "warning: config.toml: hf2q no longer uses {}; every model has its own value ({} still sets one)",
+            keys.join(", "),
+            flags.join(", "),
+        );
     }
     document
 }

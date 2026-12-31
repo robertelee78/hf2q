@@ -33,7 +33,11 @@ use super::{
     },
     state::{AppState, ServerMetrics},
 };
-use crate::{arch::entries::qwen4exp::ENTRY, core::qwen4_encoding::Qwen4Tokenizer};
+use crate::{
+    arch::entries::qwen4exp::ENTRY,
+    core::qwen4_encoding::Qwen4Tokenizer,
+    serve::operator_ui::activity::RequestActivity,
+};
 use anyhow::{ensure, Result};
 use axum::{
     body::Bytes,
@@ -61,6 +65,7 @@ pub(crate) struct Job {
     vocab: Arc<Vocabulary>,
     tx: mpsc::Sender<GenerationEvent>,
     metrics: Arc<ServerMetrics>,
+    ui: RequestActivity,
     start: Instant,
     timeout: u64,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
@@ -91,8 +96,16 @@ async fn respond(
     };
     let (tx, rx) = mpsc::channel(OUTPUT);
     metrics.chat_completions_started.fetch_add(1, Relaxed);
+    let ui = RequestActivity::new(
+        ENTRY.arch,
+        None,
+        if stream { "sse" } else { "unary" },
+        req.prompt.len(),
+        req.sampling.max_tokens,
+    );
     permit.send(Job {
         id: id.clone(),
+        ui,
         req,
         vocab,
         tx,

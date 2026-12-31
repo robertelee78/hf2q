@@ -423,12 +423,7 @@ pub(crate) fn serve_public(
         stop.store(true, Relaxed);
         result
     });
-    let health = rt.spawn(async move {
-        match crate::serve::await_direct_http_health(address, auth_token.as_deref()).await {
-            Ok(()) => crate::serve::operator_ui::http_ready(),
-            Err(error) => tracing::warn!(%error, "Inkling HTTP readiness was not observed"),
-        }
-    });
+    rt.block_on(async { crate::serve::screen::ready_when_healthy(address, auth_token) });
     let result = admission::serve(targets, |targets| {
         schedule::run(
             targets, tower, archive, &mut jobs, &vocab, &stopping, &mut None, &mut None,
@@ -448,7 +443,6 @@ pub(crate) fn serve_public(
     let result = rt
         .block_on(supervise(jobs, result, server, &AtomicBool::new(false)))
         .map(|_| ());
-    health.abort();
     result
 }
 

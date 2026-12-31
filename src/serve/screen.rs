@@ -1,0 +1,108 @@
+//! What a person sees from `hf2q serve`, the same for every model: a progress
+//! row while it loads, what it offers, then the live screen. A model family
+//! brings only its facts; it never decides whether there is a screen.
+use super::*;
+
+/// From the start of loading until the server listens.
+pub(super) struct Screen {
+    // Declared first, so on an error the row ends before the logs are shown.
+    pub(super) startup: Option<DirectStartupUi>,
+    logs: Option<operator_ui::StartupLogGuard>,
+    mode: cli::OperatorUiArg,
+    text_logs: bool,
+}
+
+/// The head of the live screen.
+pub(super) struct Live {
+    pub(super) model: String,
+    pub(super) family: String,
+    pub(super) offer: String,
+}
+
+/// Kept for as long as the server runs.
+pub(super) struct Serving {
+    _live: Option<operator_ui::OperatorUiGuard>,
+    _discovery: Option<discovery::LocalServiceRegistration>,
+}
+
+impl Screen {
+    pub(super) fn begin(args: &cli::ServeArgs, log_format: cli::LogFormat, target: Option<&str>) -> Self {
+        let text_logs = matches!(log_format, cli::LogFormat::Text);
+        let terminal = (!args.quiet && text_logs).then(|| std::sync::Arc::new(DirectTerminal::new()));
+        let interactive = interactive_startup_enabled(
+            terminal.as_ref().is_some_and(|terminal| terminal.can_render_interactive()),
+        );
+        // Decide before capturing logs whether there is a live row.
+        let logs = interactive.then(operator_ui::begin_startup_log_capture);
+        let startup = terminal.map(|terminal| DirectStartupUi::with_terminal(interactive, terminal));
+        if let Some(ui) = &startup {
+            ui.announce_direct(target);
+        }
+        Self { startup, logs, mode: args.operator_ui, text_logs }
+    }
+
+    /// The listener is bound. `facts` prints what this model offers; it stays
+    /// in the terminal above the live screen.
+    pub(super) async fn listening(
+        mut self,
+        listener: &tokio::net::TcpListener,
+        prepared: bool,
+        live: Option<Live>,
+        facts: impl FnOnce(),
+    ) -> Result<Serving> {
+        let address = listener.local_addr().context("reading bound hf2q HTTP address")?;
+        tracing::info!(addr = %address, "hf2q HTTP server listening");
+        let discovery = if discovery::is_supported() {
+            match discovery::register_bound_listener(listener).await {
+                Ok(registration) => {
+                    tracing::info!(
+                        service = registration.service_name(),
+                        port = registration.port(),
+                        "hf2q LocalOnly discovery registered"
+                    );
+                    Some(registration)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, port = address.port(),
+                        "hf2q LocalOnly discovery unavailable; HTTP serving continues");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let endpoint = format!("http://{address}");
+        if let Some(mut ui) = self.startup.take() {
+            // Not a claim that HTTP is ready; `http_ready` says that later.
+            ui.listener_bound(&endpoint, prepared);
+        }
+        if let Some(mut logs) = self.logs.take() {
+            let _ = logs.finish();
+        }
+        facts();
+        let live = match live {
+            Some(Live { model, family, offer }) => {
+                match operator_ui::start(self.mode, self.text_logs, model, family, endpoint, offer) {
+                    Ok(live) => live,
+                    Err(error) if self.mode == cli::OperatorUiArg::Auto => {
+                        tracing::warn!(%error, "automatic operator dashboard unavailable; plain HTTP serving continues");
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            None => None,
+        };
+        Ok(Serving { _live: live, _discovery: discovery })
+    }
+}
+
+/// Mark the live screen ready once the server really answers.
+pub(super) fn ready_when_healthy(address: std::net::SocketAddr, auth_token: Option<String>) {
+    tokio::spawn(async move {
+        match await_direct_http_health(address, auth_token.as_deref()).await {
+            Ok(()) => operator_ui::http_ready(),
+            Err(error) => tracing::warn!(%error, "HTTP readiness was not observed"),
+        }
+    });
+}

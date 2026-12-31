@@ -34,6 +34,7 @@ mod info;
 mod info_catalog;
 mod info_report;
 mod inkling_public;
+mod screen;
 mod speed_line;
 #[allow(dead_code)]
 pub mod kv_persist;
@@ -4777,11 +4778,6 @@ pub fn cmd_serve(
     )
     .map_err(anyhow::Error::msg)?;
     let lcp_resume_budget = resolved_lcp_resume_budget.budget;
-    eprintln!(
-        "[hf2q lcp] byte_budget={} (source={})",
-        lcp_resume_budget.bytes(),
-        resolved_lcp_resume_budget.source_label()
-    );
     let behavior = operator_settings::resolve_serve_behavior(&args.behavior)
         .map_err(anyhow::Error::msg)?;
     tracing::info!(
@@ -4837,6 +4833,30 @@ pub fn cmd_serve(
         // --gcd-schema is (requires attribute); the grammar above is Some.
         gcd_schema_locked: args.gcd_schema_locked,
     };
+    // Every model gets the same screen, so it starts before any family branch.
+    let mut screen = {
+        let target = repository_spec
+            .as_ref()
+            .map(|spec| spec.repository.as_str())
+            .or_else(|| args.model.as_deref().and_then(Path::to_str));
+        screen::Screen::begin(&args, log_format, target)
+    };
+    // The real loader callbacks execute on this startup thread. Both sinks are
+    // bounded/nonblocking; a slow terminal or parent cannot stall native work.
+    let load_progress_observer = {
+        let progress = chat_startup_progress
+            .as_ref()
+            .and_then(ChatStartupProgress::try_clone);
+        let direct = screen.startup.as_ref().map(DirectStartupUi::publisher);
+        startup_progress::observe_load(move |event| {
+            if let Some(progress) = progress.as_ref() {
+                progress.publish(&event);
+            }
+            if let Some(direct) = direct.as_ref() {
+                direct.event(event);
+            }
+        })
+    };
     if args.planning.experimental_qwen4_ple.is_some() && args.model.is_some() {
         let chat = chat_owned_listener.zip(chat_parent_lifeline);
         return qwen4_admission::serve(
@@ -4845,6 +4865,7 @@ pub fn cmd_serve(
             operator_defaults,
             chat,
             chat_startup_progress,
+            (screen, load_progress_observer),
             args.mmproj.is_some(),
         );
     }
@@ -4912,40 +4933,6 @@ pub fn cmd_serve(
 
     let mut automatic_mmproj = false;
     let mut automatic_projector_fallback = None;
-    let human_startup_progress = !args.quiet && matches!(log_format, cli::LogFormat::Text);
-    let startup_terminal = human_startup_progress
-        .then(|| std::sync::Arc::new(DirectTerminal::new()));
-    let interactive_startup = interactive_startup_enabled(
-        startup_terminal.as_ref().is_some_and(|terminal| terminal.can_render_interactive()),
-    );
-    // Decide fallback before capturing logs, but retain teardown order: the
-    // live row must finish before captured logs flush on success or error.
-    let mut startup_log_capture = interactive_startup.then(operator_ui::begin_startup_log_capture);
-    let mut direct_startup_ui = startup_terminal
-        .map(|terminal| DirectStartupUi::with_terminal(interactive_startup, terminal));
-    if let Some(ui) = direct_startup_ui.as_mut() {
-        let target = repository_spec
-            .as_ref()
-            .map(|spec| spec.repository.as_str())
-            .or_else(|| args.model.as_deref().and_then(Path::to_str));
-        let _ = ui.announce_direct(target);
-    }
-    // The real loader callbacks execute on this startup thread. Both sinks are
-    // bounded/nonblocking; a slow terminal or parent cannot stall native work.
-    let load_progress_observer = {
-        let progress = chat_startup_progress
-            .as_ref()
-            .and_then(ChatStartupProgress::try_clone);
-        let direct = direct_startup_ui.as_ref().map(DirectStartupUi::publisher);
-        startup_progress::observe_load(move |event| {
-            if let Some(progress) = progress.as_ref() {
-                progress.publish(&event);
-            }
-            if let Some(direct) = direct.as_ref() {
-                direct.event(event);
-            }
-        })
-    };
     let mut startup_managed_identity = None;
     let mut startup_history_identity = None;
     let mut startup_model_authority = None;
@@ -4958,7 +4945,7 @@ pub fn cmd_serve(
         let mut report = |event| {
             emit_startup_event(
                 chat_startup_progress.as_mut(),
-                direct_startup_ui.as_mut(),
+                screen.startup.as_mut(),
                 event,
             )
         };
@@ -5027,7 +5014,7 @@ pub fn cmd_serve(
             if let Some(reason) = text_only_reason(warning) {
                 emit_startup_event(
                     chat_startup_progress.as_mut(),
-                    direct_startup_ui.as_mut(),
+                    screen.startup.as_mut(),
                     startup_progress::StartupEvent::TextOnlyFallback { reason },
                 );
             }
@@ -5074,10 +5061,6 @@ pub fn cmd_serve(
                     args.mmproj = None;
                 }
             }
-            // Qwen4 has its own server; end the startup display before it prints.
-            drop(load_progress_observer);
-            drop(direct_startup_ui);
-            drop(startup_log_capture);
             let chat = chat_owned_listener.zip(chat_parent_lifeline);
             return qwen4_admission::serve(
                 &args,
@@ -5085,6 +5068,7 @@ pub fn cmd_serve(
                 operator_defaults,
                 chat,
                 chat_startup_progress,
+                (screen, load_progress_observer),
                 args.mmproj.is_some() && !automatic_mmproj,
             );
         }
@@ -5179,9 +5163,7 @@ pub fn cmd_serve(
                 chat_owned_listener,
                 chat_parent_lifeline,
                 chat_startup_progress,
-                direct_startup_ui,
-                startup_log_capture,
-                log_format,
+                screen,
             );
         }
         // Its store is written only when a running server unloads the model.
@@ -5204,7 +5186,7 @@ pub fn cmd_serve(
         }
         emit_startup_event(
             chat_startup_progress.as_mut(),
-            direct_startup_ui.as_mut(),
+            screen.startup.as_mut(),
             startup_progress::StartupEvent::TextOnlyFallback { reason },
         );
     }
@@ -5693,7 +5675,7 @@ pub fn cmd_serve(
         let text_load_started = std::time::Instant::now();
         emit_startup_event(
             chat_startup_progress.as_mut(),
-            direct_startup_ui.as_mut(),
+            screen.startup.as_mut(),
             startup_progress::StartupEvent::TextLoad {
                 quant: pool_quant.as_str().to_owned(),
                 bytes: crate::inference::gguf_storage::resident_bytes(&resolved.gguf_path)?,
@@ -5751,7 +5733,7 @@ pub fn cmd_serve(
         drop(pool_guard);
         emit_startup_event(
             chat_startup_progress.as_mut(),
-            direct_startup_ui.as_mut(),
+            screen.startup.as_mut(),
             startup_progress::StartupEvent::TextReady {
                 elapsed_ms: text_load_started.elapsed().as_millis() as u64,
             },
@@ -6128,7 +6110,7 @@ pub fn cmd_serve(
     let projector_started = args.mmproj.as_ref().map(|path| {
         emit_startup_event(
             chat_startup_progress.as_mut(),
-            direct_startup_ui.as_mut(),
+            screen.startup.as_mut(),
             startup_progress::StartupEvent::ProjectorLoad {
                 bytes: std::fs::metadata(path)
                     .map(|metadata| metadata.len())
@@ -6147,7 +6129,7 @@ pub fn cmd_serve(
             tracing::warn!(%error, "automatic mmproj rejected; continuing text-only");
             emit_startup_event(
                 chat_startup_progress.as_mut(),
-                direct_startup_ui.as_mut(),
+                screen.startup.as_mut(),
                 startup_progress::StartupEvent::TextOnlyFallback {
                     reason: startup_progress::TextOnlyReason::ProjectorLoadRejected,
                 },
@@ -6160,7 +6142,7 @@ pub fn cmd_serve(
         if let Some(started) = projector_started {
             emit_startup_event(
                 chat_startup_progress.as_mut(),
-                direct_startup_ui.as_mut(),
+                screen.startup.as_mut(),
                 startup_progress::StartupEvent::ProjectorReady {
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     picture_bytes: mmproj.vision_cache.byte_budget() as u64,
@@ -6245,76 +6227,43 @@ pub fn cmd_serve(
         if let Some(lifeline) = chat_parent_lifeline.as_mut() {
             lifeline.publish_ready(local_addr.port())?;
         }
-        tracing::info!(
-            addr = %local_addr,
-            "hf2q HTTP server listening"
-        );
-        let local_discovery_registration = if discovery::is_supported() {
-            match discovery::register_bound_listener(&listener).await {
-                Ok(registration) => {
-                    tracing::info!(
-                        service = registration.service_name(),
-                        port = registration.port(),
-                        "hf2q LocalOnly discovery registered"
-                    );
-                    Some(registration)
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        port = local_addr.port(),
-                        "hf2q LocalOnly discovery unavailable; HTTP serving continues"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let serving_endpoint = format!("http://{local_addr}");
-        if let Some(ui) = direct_startup_ui.as_mut() {
-            // This is deliberately not an HTTP-ready claim. The listener is
-            // bound and the model is prepared, but `axum::serve` has not yet
-            // begun polling. Owned chat publishes authoritative readiness on
-            // its private lifeline and then performs a parent-side HTTP check.
-            let _ = ui.listener_bound(&serving_endpoint, startup_engine_for_banner.is_some());
-        }
-        drop(direct_startup_ui);
-        if let Some(capture) = startup_log_capture.as_mut() {
-            let _ = capture.finish();
-        }
-        if let Some(engine) = startup_engine_for_banner.as_ref() {
-            let mut stdout = std::io::stdout();
-            let mut banner_info = engine.info().clone();
-            if startup_vision_projector.is_some() {
-                banner_info.vision_projector = startup_vision_projector.clone();
-            }
-            if let Err(error) = maybe_print_serve_banner(
-                &banner_info,
-                &mut stdout,
-                stdout_is_tty,
-                suppress_human_banner,
-            ) {
-                tracing::warn!(%error, "serve load banner unavailable; HTTP serving continues");
-            }
-        }
-        let operator_identity = startup_engine_for_banner
+        let live = startup_engine_for_banner
             .as_ref()
-            .map(|engine| {
-                (
-                    engine.info().model_id.clone(),
-                    engine.info().arch_family.as_str().to_owned(),
-                    speed_line::offer(
-                        drafts(engine),
-                        engine.context_length(),
-                        engine.max_slots(),
-                    ),
-                )
+            .map(|engine| screen::Live {
+                model: engine.info().model_id.clone(),
+                family: engine.info().arch_family.as_str().to_owned(),
+                offer: speed_line::offer(
+                    drafts(engine),
+                    engine.context_length(),
+                    engine.max_slots(),
+                ),
             })
             .or_else(|| {
-                matches!(operator_ui_mode, cli::OperatorUiArg::Dashboard)
-                    .then(|| ("no model preloaded".into(), "none".into(), "models load on their first request".into()))
+                matches!(operator_ui_mode, cli::OperatorUiArg::Dashboard).then(|| screen::Live {
+                    model: "no model preloaded".into(),
+                    family: "none".into(),
+                    offer: "models load on their first request".into(),
+                })
             });
+        let serving = screen
+            .listening(&listener, startup_engine_for_banner.is_some(), live, || {
+                let Some(engine) = startup_engine_for_banner.as_ref() else {
+                    return;
+                };
+                let mut banner_info = engine.info().clone();
+                if startup_vision_projector.is_some() {
+                    banner_info.vision_projector = startup_vision_projector.clone();
+                }
+                if let Err(error) = maybe_print_serve_banner(
+                    &banner_info,
+                    &mut std::io::stdout(),
+                    stdout_is_tty,
+                    suppress_human_banner,
+                ) {
+                    tracing::warn!(%error, "serve load banner unavailable; HTTP serving continues");
+                }
+            })
+            .await?;
         // ADR-017 Closure iter-10 (2026-05-05): drop the banner-only
         // Engine clone NOW. Without this, the clone (an `Arc<EngineInner>`
         // ref) lived for the entire `rt.block_on` async block — i.e. the
@@ -6328,25 +6277,6 @@ pub fn cmd_serve(
         // which is a `&LoadInfo` borrow — we don't need the engine
         // afterwards.
         drop(startup_engine_for_banner);
-        let _operator_ui = if let Some((model, family, offer)) = operator_identity {
-            match operator_ui::start(
-                operator_ui_mode,
-                matches!(log_format, cli::LogFormat::Text),
-                model,
-                family,
-                format!("http://{local_addr}"),
-                offer,
-            ) {
-                Ok(ui) => ui,
-                Err(error) if matches!(operator_ui_mode, cli::OperatorUiArg::Auto) => {
-                    tracing::warn!(%error, "automatic operator dashboard unavailable; plain HTTP serving continues");
-                    None
-                }
-                Err(error) => return Err(error),
-            }
-        } else {
-            None
-        };
         if let Some((repository, revision, quant, path)) = startup_history_identity.as_ref() {
             match state_for_warmup.cache.lock() {
                 Ok(mut cache_guard) => {
@@ -6455,7 +6385,7 @@ pub fn cmd_serve(
         // The HTTP listener has stopped accepting and all in-flight responses
         // have drained. Remove the discovery record before the potentially
         // longer KV-cache/worker shutdown so chat never selects a dead endpoint.
-        drop(local_discovery_registration);
+        drop(serving);
 
         // Axum has stopped accepting + drained in-flight HTTP responses.
         // Each in-flight handler that called `engine.generate*` has

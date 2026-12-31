@@ -1,58 +1,61 @@
-//! Request-local dashboard lifecycle.
+//! One request on the live screen, for every model family that follows its
+//! requests with one object. It costs nothing while there is no live screen.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::serve::api::engine::GenerationResult;
-use crate::serve::operator_ui;
+use super::{track_request, RequestLifecycle};
 
-const FAMILY: &str = "deepseek41";
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Default)]
-pub(in crate::serve::api) struct RequestActivity(Option<Arc<Activity>>);
+pub(crate) struct RequestActivity(Option<Arc<Activity>>);
 
 struct Activity {
-    lifecycle: operator_ui::RequestLifecycle,
+    lifecycle: RequestLifecycle,
     prompt_tokens: usize,
     cached_tokens: AtomicUsize,
-    started: Instant,
+    /// When it left the queue.
+    started: OnceLock<Instant>,
     finished: AtomicBool,
 }
 
 impl RequestActivity {
-    pub(in crate::serve::api) fn new(
+    pub(crate) fn new(
+        family: &'static str,
         slot: Option<u32>,
         mode: &'static str,
         prompt_tokens: usize,
         max_tokens: usize,
     ) -> Self {
         let id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        match operator_ui::track_request(FAMILY, id, slot, mode, prompt_tokens, max_tokens) {
+        match track_request(family, id, slot, mode, prompt_tokens, max_tokens) {
             Some(lifecycle) => Self::from_lifecycle(lifecycle, prompt_tokens),
             None => Self::default(),
         }
     }
 
-    fn from_lifecycle(lifecycle: operator_ui::RequestLifecycle, prompt_tokens: usize) -> Self {
+    fn from_lifecycle(lifecycle: RequestLifecycle, prompt_tokens: usize) -> Self {
         Self(Some(Arc::new(Activity {
             lifecycle,
             prompt_tokens,
             cached_tokens: AtomicUsize::new(0),
-            started: Instant::now(),
+            started: OnceLock::new(),
             finished: AtomicBool::new(false),
         })))
     }
 
-    pub(in crate::serve::api) fn assign_slot(&self, slot: u32) {
+    pub(crate) fn assign_slot(&self, slot: u32) {
         if let Some(activity) = &self.0 {
             activity.lifecycle.assign_slot(slot);
         }
     }
 
-    pub(in crate::serve::api) fn plan(&self, cached_tokens: usize) {
+    pub(crate) fn plan(&self, cached_tokens: usize) {
         if let Some(activity) = &self.0 {
+            let _ = activity.started.set(Instant::now());
             activity.cached_tokens.store(cached_tokens, Ordering::Relaxed);
             activity.lifecycle.plan(
                 cached_tokens,
@@ -61,25 +64,27 @@ impl RequestActivity {
         }
     }
 
-    pub(in crate::serve::api) fn prefill(&self, position: usize) {
+    pub(crate) fn prefill(&self, position: usize) {
         if let Some(activity) = &self.0 {
             let cached = activity.cached_tokens.load(Ordering::Relaxed);
             let processed = position.saturating_sub(cached);
             activity.lifecycle.prefill(
                 processed,
                 activity.prompt_tokens.saturating_sub(cached),
-                rate(processed, activity.started.elapsed()),
+                rate(processed, activity.started.get_or_init(Instant::now).elapsed()),
             );
         }
     }
 
-    pub(super) fn decode(&self, generated: usize, maximum: usize, elapsed: Duration) {
+    pub(crate) fn decode(&self, generated: usize, maximum: usize, elapsed: Duration) {
         if let Some(activity) = &self.0 {
-            activity.lifecycle.decode(generated, maximum, rate(generated, elapsed));
+            // The clock starts with the first token.
+            let rate = rate(generated.saturating_sub(1), elapsed);
+            activity.lifecycle.decode(generated, maximum, rate);
         }
     }
 
-    pub(in crate::serve::api) fn finish(&self, outcome: &'static str) {
+    pub(crate) fn finish(&self, outcome: &'static str) {
         if let Some(activity) = &self.0 {
             if !activity.finished.swap(true, Ordering::Relaxed) {
                 activity.lifecycle.finish(outcome);
@@ -87,7 +92,7 @@ impl RequestActivity {
         }
     }
 
-    pub(in crate::serve::api) fn send_unary(
+    pub(crate) fn send_unary(
         &self,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<GenerationResult>>,
         result: anyhow::Result<GenerationResult>,
@@ -105,7 +110,7 @@ impl RequestActivity {
         });
     }
 
-    pub(in crate::serve::api) fn finish_result(
+    pub(crate) fn finish_result(
         &self,
         result: &anyhow::Result<GenerationResult>,
         cancelled: bool,

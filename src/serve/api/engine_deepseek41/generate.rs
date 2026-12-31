@@ -2,9 +2,8 @@
 //! E8 owns every sampling and grammar transition, including forced closes.
 
 mod output;
-mod progress;
 mod spec;
-pub(in crate::serve::api) use progress::RequestActivity;
+pub(in crate::serve::api) use crate::serve::operator_ui::activity::RequestActivity;
 pub(in crate::serve::api) use spec::joint::{Block, JointSpec};
 pub(in crate::serve::api) use spec::solo_dice;
 
