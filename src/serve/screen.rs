@@ -85,11 +85,12 @@ impl Screen {
             let text = format!("\n{}\n{}\nReady: {endpoint}/v1  ·  started in {}s\n\n",
                 live.model, live.offer, self.started.elapsed().as_secs());
             // Nobody has to read this for the server to run.
-            let writer = std::thread::spawn(move || {
+            let writer = std::thread::Builder::new().spawn(move || {
                 let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
             });
             let started = std::time::Instant::now();
-            while !writer.is_finished() && started.elapsed() < std::time::Duration::from_millis(250) {
+            while writer.as_ref().is_ok_and(|writer| !writer.is_finished())
+                && started.elapsed() < std::time::Duration::from_millis(250) {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         }

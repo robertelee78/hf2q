@@ -13517,6 +13517,7 @@ fn admit_gemma4_slot_routed(
     };
 
     if reply.client_closed() {
+        params.ended_waiting("cancelled");
         reply.record_client_cancellation();
         scheduler.record_slot_high_water(handle, 0);
         scheduler.release(handle);
