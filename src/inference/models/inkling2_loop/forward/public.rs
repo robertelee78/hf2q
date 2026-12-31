@@ -66,7 +66,7 @@ impl<'a> Target<'a> {
             {
                 Ok(tower) => tower,
                 Err(error) if automatic_projector => {
-                    eprintln!("Inkling projector unavailable; serving text-only: {error:#}");
+                    tracing::warn!("Inkling projector unavailable; serving text-only: {error:#}");
                     geometry.projector = false;
                     geometry.projector_dropped = true;
                     None
@@ -81,7 +81,7 @@ impl<'a> Target<'a> {
                 rounded += tower.rounded_tensors();
             }
             if rounded != 0 {
-                eprintln!("Inkling: rounded {rounded} small state/controller tensors to BF16.");
+                tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Inkling: rounded {rounded} small state/controller tensors to BF16.");
             }
             let graph = graph::Graph::new(
                 d,

@@ -103,18 +103,19 @@ pub(in crate::serve) fn serve(
     let images_off = notes.iter().find_map(|note| note.strip_prefix(IMAGES_OFF))
         // The general answer already says how to give one.
         .filter(|reason| !reason.starts_with("no projector")).map(str::to_owned);
-    let facts = if args.quiet {
+    if args.quiet {
         if let Some(reason) = &images_off {
             tracing::warn!("{IMAGES_OFF}{reason}");
         }
-        String::new()
     } else {
-        let mut lines = vec![describe(&files), decision.summary()];
-        lines.extend(fewer.map(str::to_owned));
-        lines.extend(notes);
-        lines.push("When a conversation outgrows the context, requests are refused.\n".into());
-        lines.join("\n")
-    };
+        for line in describe(&files).lines() {
+            tracing::info!("{line}");
+        }
+        let told = [decision.summary()].into_iter().chain(fewer.map(str::to_owned)).chain(notes);
+        for line in told.collect::<Vec<_>>().iter().flat_map(|text| text.lines()) {
+            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "{line}");
+        }
+    }
     decision.pin(&mut config);
     let model = qwen4::Model {
         id: id(path)?,
@@ -130,7 +131,6 @@ pub(in crate::serve) fn serve(
         family: crate::arch::entries::qwen4exp::ENTRY.arch.into(),
         offer: speed_line::offer(model.files.drafting(), Some(model.context), decision.slots),
     };
-    let ready = (!args.quiet).then(|| model.id.clone());
     let state = AppState::new_for_serve(server, false, config.queue_capacity, None)?;
     qwen4::serve(listener, state, config, model, tokenizer, async move |listener| {
         // `hf2q chat` waits for both before it asks anything.
@@ -141,12 +141,7 @@ pub(in crate::serve) fn serve(
             chat.publish_ready(address.port())?;
         }
         screen
-            .listening(listener, true, Some(live), || {
-                if let Some(id) = ready {
-                    eprint!("{facts}");
-                    eprintln!("Ready: http://{address}/v1 (model {id})");
-                }
-            })
+            .listening(listener, Some(live))
             .await
     })
 }

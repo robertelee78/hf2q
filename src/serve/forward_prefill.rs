@@ -1376,7 +1376,7 @@ impl MlxModelWeights {
                 // path gate; SerialFifo byte-equivalence verified at the
                 // source-grep level via H86 sibling-signature pin).
                 if self.hybrid_kv.is_none() {
-                    eprintln!("[ADR-028 Phase 10c] Allocating hybrid_kv ({} layers, F16 K + TQ-HB V {}-bit) [prefill]",
+                    tracing::debug!("[ADR-028 Phase 10c] Allocating hybrid_kv ({} layers, F16 K + TQ-HB V {}-bit) [prefill]",
                         num_layers, tq_codebook_bits_prefill);
                     let mut hybrid_vec: Vec<crate::inference::models::gemma4::HybridKvBuffers> =
                         Vec::with_capacity(num_layers);
@@ -1494,7 +1494,7 @@ impl MlxModelWeights {
                 // path gate; SerialFifo byte-equivalence verified at the
                 // source-grep level via H86 sibling-signature pin).
                 if self.leg_hb_encoded.is_none() {
-                    eprintln!(
+                    tracing::debug!(
                         "[iter-21 Track B] Allocating leg_hb_encoded ({}-bit, {} layers)",
                         tq_codebook_bits_prefill, num_layers
                     );
@@ -1568,7 +1568,7 @@ impl MlxModelWeights {
                     // see file-level iter-222 closure note in `forward_mlx.rs`.
                     // `flash_attn_vec_tq_hb` reads `leg_hb_encoded` directly with no
                     // F32 round-trip.
-                    eprintln!(
+                    tracing::debug!(
                         "[iter-21 Track B] leg_hb_encoded ready ({} layers)",
                         num_layers
                     );

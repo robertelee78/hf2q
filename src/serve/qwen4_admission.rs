@@ -684,9 +684,8 @@ impl Decision {
             ),
         };
         format!(
-            "Context: {} tokens for each of {} conversation(s)\nMemory: {} reserved of {} available{beside}{reduced}",
-            self.context_per_slot,
-            self.slots,
+            "Context: {} tokens for each conversation\nMemory: {} reserved of {} available{beside}{reduced}",
+            super::speed_line::grouped(self.context_per_slot),
             gib(self.bytes.peak),
             gib(self.limits.effective_peak_limit),
         )

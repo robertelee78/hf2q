@@ -13547,11 +13547,6 @@ fn admit_gemma4_slot_routed(
         "gemma4",
         operator_request_id,
         Some(handle.slot_id.0),
-        if matches!(&reply, SlotReply::Stream { .. }) {
-            "slot-stream"
-        } else {
-            "slot-unary"
-        },
         prompt_tokens.len(),
         params.max_tokens,
     );
@@ -15171,17 +15166,12 @@ fn admit_gemma4_slots_batched(
     for (_, _, _, reply) in &mut admitted {
         reply.accept_stream_admission();
     }
-    for (handle, prompt_tokens, params, reply) in &admitted {
+    for (handle, prompt_tokens, params, _) in &admitted {
         let request_id = gemma4_operator_request_id(*handle);
         crate::serve::operator_ui::request_started(
             "gemma4",
             request_id,
             Some(handle.slot_id.0),
-            if matches!(reply, SlotReply::Stream { .. }) {
-                "slot-stream-batched"
-            } else {
-                "slot-unary-batched"
-            },
             prompt_tokens.len(),
             params.max_tokens,
         );
@@ -19509,11 +19499,6 @@ fn admit_qwen35_slot(
         "qwen35",
         operator_request_id,
         Some(handle.slot_id.0),
-        if matches!(&reply, SlotReply::Stream { .. }) {
-            "slot-stream"
-        } else {
-            "slot-unary"
-        },
         prompt_tokens.len(),
         params.max_tokens,
     );

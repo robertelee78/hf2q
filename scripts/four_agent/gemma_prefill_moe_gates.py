@@ -43,8 +43,8 @@ S3_OTHER_BAND = 0.03
 BOOTSTRAP_SAMPLES = 10000
 BOOTSTRAP_SEED = 6900
 
-HEADER = re.compile(r"^Batched prefill: .*seq_len=(\d+)")
-COMPLETE = re.compile(r"^Batched prefill complete: (\d+) tokens in ([0-9.]+) ms")
+HEADER = re.compile(r"(?:^|: )Batched prefill: .*seq_len=(\d+)")
+COMPLETE = re.compile(r"(?:^|: )Batched prefill complete: (\d+) tokens in ([0-9.]+) ms")
 JOINT = re.compile(r'transaction="joint warm" requests=(\d+) advanced_tokens=(\d+)')
 LANE = re.compile(r"bounded prefill transaction complete slot=(\d+) advanced_tokens=(\d+)")
 
@@ -53,12 +53,12 @@ def warm_transactions(text):
     """Ordered warm transactions of one server log: dicts with lanes, rows (per lane, sorted), wall_ms."""
     out, current, pending_lanes = [], None, 0
     for line in text.splitlines():
-        header = HEADER.match(line)
+        header = HEADER.search(line)
         if header:
             current = {"warm": "live=" in line, "seq_len": int(header.group(1))}
             pending_lanes = 0
             continue
-        complete = COMPLETE.match(line)
+        complete = COMPLETE.search(line)
         if complete and current is not None:
             if current["warm"]:
                 rows = int(complete.group(1))

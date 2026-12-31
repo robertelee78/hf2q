@@ -131,7 +131,6 @@ enum Event {
     Started {
         key: RequestKey,
         slot: Option<u32>,
-        mode: &'static str,
         prompt_tokens: usize,
         max_tokens: usize,
     },
@@ -185,7 +184,6 @@ enum Phase {
 struct RequestView {
     key: RequestKey,
     slot: Option<u32>,
-    mode: &'static str,
     phase: Phase,
     prompt_tokens: usize,
     max_tokens: usize,
@@ -530,14 +528,12 @@ pub(crate) fn request_started(
     family: &'static str,
     id: u64,
     slot: Option<u32>,
-    mode: &'static str,
     prompt_tokens: usize,
     max_tokens: usize,
 ) {
     let _ = publish(Event::Started {
         key: RequestKey { family, id },
         slot,
-        mode,
         prompt_tokens,
         max_tokens,
     });
@@ -547,23 +543,21 @@ pub(crate) fn track_request(
     family: &'static str,
     id: u64,
     slot: Option<u32>,
-    mode: &'static str,
     prompt_tokens: usize,
     max_tokens: usize,
 ) -> Option<RequestLifecycle> {
     let publisher = EVENT_SINK.lock().ok()?.as_ref()?.clone();
-    Some(track_with(publisher, RequestKey { family, id }, slot, mode, prompt_tokens, max_tokens))
+    Some(track_with(publisher, RequestKey { family, id }, slot, prompt_tokens, max_tokens))
 }
 
 fn track_with(
     publisher: Arc<EventPublisher>,
     key: RequestKey,
     slot: Option<u32>,
-    mode: &'static str,
     prompt_tokens: usize,
     max_tokens: usize,
 ) -> RequestLifecycle {
-    publisher.publish(Event::Started { key, slot, mode, prompt_tokens, max_tokens });
+    publisher.publish(Event::Started { key, slot, prompt_tokens, max_tokens });
     RequestLifecycle { key, publisher }
 }
 
@@ -768,7 +762,6 @@ fn apply_lifecycle_event(state: &mut LifecycleState, event: Event) {
         Event::Started {
             key,
             slot,
-            mode,
             prompt_tokens,
             max_tokens,
         } => {
@@ -785,7 +778,6 @@ fn apply_lifecycle_event(state: &mut LifecycleState, event: Event) {
                 RequestView {
                     key,
                     slot,
-                    mode,
                     phase: Phase::Queued,
                     prompt_tokens,
                     max_tokens,

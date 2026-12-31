@@ -73,13 +73,13 @@ impl TextOnlyReason {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::ProjectorUnavailable => {
-                "no unambiguous compatible multimodal projector was available"
+                "no matching image projector (mmproj) was found"
             }
             Self::ProjectorPairRejected => {
-                "the automatic multimodal projector pair failed safety checks"
+                "the image projector does not match the model"
             }
             Self::ProjectorLoadRejected => {
-                "the automatic multimodal projector failed compatibility or warmup"
+                "the image projector could not be loaded"
             }
         }
     }
@@ -122,51 +122,27 @@ impl LoadStage {
         }
     }
 
-    pub(crate) const fn compact_label(self) -> &'static str {
-        match self {
-            Self::Admission => "model admission",
-            Self::Header => "GGUF metadata",
-            Self::ModelVerification => "checking files",
-            Self::ModelLoad => "weights/tokenizer",
-            Self::GlpBinding => "GLP binding",
-            Self::WeightCatalog => "tensor catalog",
-            Self::WeightMapping => "Metal mapping",
-            Self::WeightResidency => "resident tensors",
-            Self::CacheAllocation => "cache allocation",
-            Self::WeightPreparation => "weight preparation",
-            Self::CompanionLoad => "DSpark tensors",
-            Self::CompanionPreparation => "DSpark preparation",
-            Self::WorkerProvisioning => "worker/slots",
-            Self::KernelWarmup => "kernel warmup",
-            Self::ProjectorValidation => "projector checks",
-            Self::ProjectorTransfer => "projector transfer",
-            Self::ProjectorWarmup => "projector warmup",
-            Self::EmbeddingLoad => "embedding load",
-            Self::EmbeddingWarmup => "embedding warmup",
-        }
-    }
-
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Admission => "checking model and companion admission",
-            Self::Header => "validating GGUF metadata",
-            Self::ModelVerification => "checking new or changed model files",
-            Self::ModelLoad => "loading model weights and tokenizer",
-            Self::GlpBinding => "binding GLP weights",
-            Self::WeightCatalog => "validating weight catalog",
-            Self::WeightMapping => "mapping weight storage into Metal",
-            Self::WeightResidency => "making weights resident",
-            Self::CacheAllocation => "allocating attention caches and scratch",
-            Self::WeightPreparation => "preparing served weight projections",
-            Self::CompanionLoad => "loading DSpark companion",
-            Self::CompanionPreparation => "preparing DSpark companion projections",
-            Self::WorkerProvisioning => "provisioning inference worker and slots",
-            Self::KernelWarmup => "warming inference kernels",
-            Self::ProjectorValidation => "validating multimodal projector",
-            Self::ProjectorTransfer => "transferring multimodal projector weights",
-            Self::ProjectorWarmup => "warming multimodal projector kernels",
+            Self::Admission => "checking that the model fits",
+            Self::Header => "reading the file header",
+            Self::ModelVerification => "checking new or changed files",
+            Self::ModelLoad => "loading weights and tokenizer",
+            Self::GlpBinding => "loading the GLP file",
+            Self::WeightCatalog => "checking the weights",
+            Self::WeightMapping => "mapping the weights",
+            Self::WeightResidency => "loading weights into memory",
+            Self::CacheAllocation => "reserving memory for conversations",
+            Self::WeightPreparation => "preparing weights",
+            Self::CompanionLoad => "loading the drafter",
+            Self::CompanionPreparation => "preparing the drafter",
+            Self::WorkerProvisioning => "preparing conversations",
+            Self::KernelWarmup => "warming up",
+            Self::ProjectorValidation => "checking the image projector",
+            Self::ProjectorTransfer => "loading the image projector",
+            Self::ProjectorWarmup => "warming up the image projector",
             Self::EmbeddingLoad => "loading embedding model",
-            Self::EmbeddingWarmup => "warming embedding kernels",
+            Self::EmbeddingWarmup => "warming up the embedding model",
         }
     }
 }
@@ -470,13 +446,8 @@ impl StartupEvent {
                 clean(repository),
                 clean(quant)
             ),
-            Self::TextLoad {
-                quant,
-                bytes,
-                filename,
-            } => format!(
-                "load: loading local {} GGUF `{}` ({}) into Metal and warming kernels",
-                clean(quant),
+            Self::TextLoad { bytes, filename, .. } => format!(
+                "load: loading `{}` ({})",
                 clean(filename),
                 human_bytes(*bytes)
             ),
@@ -499,7 +470,7 @@ impl StartupEvent {
             },
             Self::TextReady { elapsed_ms } => {
                 format!(
-                    "load: text model load and warmup complete in {}",
+                    "load: model loaded in {}",
                     format_millis(*elapsed_ms)
                 )
             }
@@ -523,13 +494,13 @@ impl StartupEvent {
         match self {
             Self::LocalSearch { .. } => "searching local model stores".into(),
             Self::LocalCandidate { .. } => {
-                "inspecting bounded GGUF metadata and tensor directory".into()
+                "reading the file header".into()
             }
             Self::VerifyStart { .. } | Self::VerifyProgress { .. } => {
-                "verifying immutable payload bytes".into()
+                "checking the file".into()
             }
             Self::LocalReady { .. } | Self::ModelPrepared { .. } => {
-                "preparing the compatible local model".into()
+                "preparing the model".into()
             }
             Self::HubMetadata { .. } => "querying Hugging Face metadata".into(),
             Self::HostedDownload { .. } | Self::HostedDownloadProgress { .. } => {
@@ -539,12 +510,12 @@ impl StartupEvent {
                 "locating or downloading the multimodal projector".into()
             }
             Self::NativeConversion { .. } => "running native hf2q conversion".into(),
-            Self::TextLoad { .. } => "loading and warming the text model".into(),
+            Self::TextLoad { .. } => "loading the model".into(),
             Self::LoadProgress { stage, .. } => stage.label().into(),
-            Self::TextReady { .. } => "finishing server startup".into(),
-            Self::ProjectorLoad { .. } => "loading and warming the multimodal projector".into(),
-            Self::ProjectorReady { .. } => "finishing server startup".into(),
-            Self::TextOnlyFallback { .. } => "finishing text-only server startup".into(),
+            Self::TextReady { .. } => "starting the server".into(),
+            Self::ProjectorLoad { .. } => "loading the image projector".into(),
+            Self::ProjectorReady { .. } => "starting the server".into(),
+            Self::TextOnlyFallback { .. } => "starting the server".into(),
         }
     }
 }

@@ -161,7 +161,7 @@ pub(super) fn render_request(request: &RequestView, width: usize) -> String {
         ),
     };
     truncate(
-        &format!("{label:<4} {phase}  {detail}  [{}]", request.mode),
+        &format!("{label:<4} {phase}  {detail}"),
         width,
     )
 }

@@ -390,11 +390,6 @@ pub(super) fn admit_cohort(
             "gemma4",
             request_id,
             Some(lane.handle.slot_id.0),
-            if matches!(lane.reply, SlotReply::Stream { .. }) {
-                "slot-stream-cold-cohort"
-            } else {
-                "slot-unary-cold-cohort"
-            },
             lane.prompt.len(),
             lane.params.max_tokens,
         );

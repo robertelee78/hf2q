@@ -26,12 +26,11 @@ impl RequestActivity {
     pub(crate) fn new(
         family: &'static str,
         slot: Option<u32>,
-        mode: &'static str,
         prompt_tokens: usize,
         max_tokens: usize,
     ) -> Self {
         let id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        match track_request(family, id, slot, mode, prompt_tokens, max_tokens) {
+        match track_request(family, id, slot, prompt_tokens, max_tokens) {
             Some(lifecycle) => Self::from_lifecycle(lifecycle, prompt_tokens),
             None => Self::default(),
         }

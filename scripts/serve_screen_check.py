@@ -92,7 +92,8 @@ try:
     started, name = time.time(), None
     while name is None:
         if server.poll() is not None or time.time() - started > STUCK:
-            show('the start failed', plain(bytes(seen)))
+            time.sleep(.5)
+            show('the start failed', plain(bytes(seen))[-1500:].replace('\r', '\n'))
             sys.exit(1)
         try:
             name = json.load(urllib.request.urlopen(url + 'models', timeout=3))['data'][0]['id']
@@ -124,6 +125,13 @@ try:
         for kind, right in (('requests', 6), ('done', 5), ('cancelled', 1), ('failed', 0)):
             if total(kind) != right:
                 fault(f'{kind}: {total(kind)} instead of {right}')
+        for frame in bytes(seen).split(b'\x1b[H\x1b[2J')[1:-1]:
+            stray = plain(frame).replace('\r', '').split('Ctrl-C shuts down cleanly', 1)
+            if len(stray) == 2 and stray[1].strip():
+                fault('text written over the live screen: ' + stray[1].strip()[:200])
+                break
+    if 'Ready: http' not in plain(before):
+        fault('the address is not left in the terminal')
     mark = len(seen)
     os.killpg(server.pid, signal.SIGINT)
     try:

@@ -66,7 +66,7 @@ pub(super) fn prepare<'a>(
     let requested = policy::parse_policy(raw.as_deref()).map_err(anyhow::Error::msg)?;
     let required = requested == policy::PolicyRequest::Required;
     if requested == policy::PolicyRequest::Off {
-        eprintln!("Inkling drafter: off ({})", policy::DFLASH2_ENV);
+        tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Inkling drafter: off ({})", policy::DFLASH2_ENV);
         return Ok((preflight, None));
     }
     let selected = match std::env::var_os(policy::DFLASH2_WEIGHTS_ENV) {
@@ -94,14 +94,14 @@ pub(super) fn prepare<'a>(
                 !required,
                 "Inkling required drafter: no compatible companion beside the model"
             );
-            eprintln!("Inkling writes without a drafter: no compatible companion beside the model");
+            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Inkling writes without a drafter: no compatible companion beside the model");
             return Ok((preflight, None));
         }
         Err(error) => {
             if required {
                 return Err(error).context("Inkling required drafter");
             }
-            eprintln!("Inkling writes without a drafter: {error:#}");
+            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Inkling writes without a drafter: {error:#}");
             return Ok((preflight, None));
         }
     };
@@ -113,7 +113,7 @@ pub(super) fn prepare<'a>(
                 return Err(error)
                     .with_context(|| format!("Inkling required drafter {}", found.path.display()));
             }
-            eprintln!(
+            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET,
                 "Inkling writes without a drafter: {}: {error:#}",
                 found.path.display()
             );
@@ -129,32 +129,35 @@ pub(super) fn attach(
     found: Option<Found>,
     geometry: &admission::PublicGeometry,
     targets: &mut [Target<'_>],
-) -> Result<()> {
+) -> Result<bool> {
     let Some(found) = found else {
-        return Ok(());
+        return Ok(false);
     };
     if geometry.drafter_dropped {
-        eprintln!(
+        tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET,
             "Inkling writes without a drafter: {}",
             geometry
                 .drafter_constraint
                 .as_deref()
                 .unwrap_or("companion does not fit in memory")
         );
-        return Ok(());
+        return Ok(false);
     }
     match Target::attach_drafter(targets, &found.file) {
-        Ok(()) => eprintln!("Inkling drafter: {}", found.path.display()),
+        Ok(()) => {
+            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Inkling drafter: {}", found.path.display());
+            Ok(true)
+        }
         Err(error) => {
             if found.required {
                 return Err(error)
                     .with_context(|| format!("Inkling required drafter {}", found.path.display()));
             }
-            eprintln!(
+            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET,
                 "Inkling writes without a drafter: {}: {error:#}",
                 found.path.display()
             );
+            Ok(false)
         }
     }
-    Ok(())
 }

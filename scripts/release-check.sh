@@ -205,7 +205,7 @@ if [[ -f "$PREFILL_2048_PROMPT" ]]; then
   echo "--- Gate 3/4 (Gate A): prefill perf on ≥2048-token prompt (batched) ---"
   PREFILL_LOG="/tmp/release_check_prefill.log"
   if ! env -u HF2Q_LAYER_POLICY -u HF2Q_TQ_CODEBOOK_BITS \
-        HF2Q_USE_DENSE=1 HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_BATCHED_PREFILL=1 \
+        HF2Q_USE_DENSE=1 HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_BATCHED_PREFILL=1 RUST_LOG=hf2q=warn,hf2q::serve::forward_prefill_batched=debug \
       "$HF2Q_BIN" generate --model "$GGUF_PATH" --prompt-file "$PREFILL_2048_PROMPT" \
         --max-tokens 1 --temperature 0 \
         >/dev/null 2>"$PREFILL_LOG"; then

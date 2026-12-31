@@ -296,7 +296,7 @@ pub(super) async fn supervise<J>(
     jobs.close();
     while jobs.recv().await.is_some() {}
     if let Err(error) = &worker {
-        eprintln!("Inkling worker failed; restart required: {error:#}");
+        tracing::error!("Inkling worker failed; restart required: {error:#}");
     }
     let stopped = server.await;
     worker?;

@@ -47,6 +47,16 @@ Decode does not display a false “percent remaining”: EOS is unknown, so
 green ready state with an unhealthy/restart-required status using the same
 one-way supervisor signal that backs `/readyz`.
 
+### Amendment, 2026-12-31: one screen for every model
+
+Qwen4 and Inkling got start paths of their own, and Qwen4 shipped without the
+live screen. The start screen, the ready line and the live screen are now one
+piece of code (`src/serve/screen.rs`), begun before any family is chosen. A
+family supplies facts, not presentation, and MUST NOT write to the terminal
+directly: the log reaches the screen, a direct print paints over it.
+`scripts/serve_screen_check.py` runs in a real terminal for every family before
+a release.
+
 ## Acceptance
 
 Before acceptance and release:

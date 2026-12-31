@@ -495,7 +495,7 @@ impl MlxModelWeights {
                         dev, layer_idx, nkv, hd, cap, is_ring,
                     )?);
                 }
-                eprintln!(
+                tracing::debug!(
                     "[ADR-028 Phase 10c] Allocated hybrid_kv ({} layers, F16 K + TQ-HB V {}-bit)",
                     num_layers, cb_bits
                 );
@@ -554,7 +554,7 @@ impl MlxModelWeights {
                         norms_per_pos,
                     });
                 }
-                eprintln!(
+                tracing::debug!(
                     "[iter-21 Track B] Allocated leg_hb_encoded ({} layers, {}-bit)",
                     num_layers, cb_bits
                 );
@@ -624,23 +624,23 @@ impl MlxModelWeights {
             *CODEBOOK_BITS.get_or_init(|| {
                 match crate::serve::api::tq_packed_descriptor::effective_tq_codebook_bits() {
                     4 => {
-                        eprintln!("[TQ KV] 4-bit legacy TQ (opt-in; 127-byte sourdough ceiling)");
+                        tracing::debug!("[TQ KV] 4-bit legacy TQ (opt-in; 127-byte sourdough ceiling)");
                         0u32
                     }
                     5 => {
-                        eprintln!("[TQ KV] 5-bit Lloyd-Max native HB SDPA");
+                        tracing::debug!("[TQ KV] 5-bit Lloyd-Max native HB SDPA");
                         5u32
                     }
                     6 => {
-                        eprintln!("[TQ KV] 6-bit Lloyd-Max native HB SDPA");
+                        tracing::debug!("[TQ KV] 6-bit Lloyd-Max native HB SDPA");
                         6u32
                     }
                     8 => {
-                        eprintln!("[TQ KV] 8-bit Lloyd-Max native HB SDPA (default)");
+                        tracing::debug!("[TQ KV] 8-bit Lloyd-Max native HB SDPA (default)");
                         8u32
                     }
                     other => {
-                        eprintln!("[TQ KV] unknown value {:?}; defaulting to 8-bit", other);
+                        tracing::debug!("[TQ KV] unknown value {:?}; defaulting to 8-bit", other);
                         8u32
                     }
                 }

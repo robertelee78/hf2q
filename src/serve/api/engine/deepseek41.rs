@@ -78,11 +78,7 @@ impl Worker {
         mut params: SamplingParams,
         mut reply: SlotReply,
     ) -> std::result::Result<(), SlotAwareGpuFatal> {
-        let mode = match &reply {
-            SlotReply::Unary(_) => "inflight-unary",
-            SlotReply::Stream { .. } => "inflight-sse",
-        };
-        let activity = RequestActivity::new("deepseek41", None, mode, prompt.len(), params.max_tokens);
+        let activity = RequestActivity::new("deepseek41", None, prompt.len(), params.max_tokens);
         if reply.client_closed() {
             activity.finish("cancelled");
             reply.record_client_cancellation();

@@ -10,6 +10,8 @@ pub(super) struct Screen {
     logs: Option<operator_ui::StartupLogGuard>,
     mode: cli::OperatorUiArg,
     text_logs: bool,
+    quiet: bool,
+    started: std::time::Instant,
 }
 
 /// The head of the live screen.
@@ -38,17 +40,15 @@ impl Screen {
         if let Some(ui) = &startup {
             ui.announce_direct(target);
         }
-        Self { startup, logs, mode: args.operator_ui, text_logs }
+        Self { startup, logs, mode: args.operator_ui, text_logs, quiet: args.quiet, started: std::time::Instant::now() }
     }
 
-    /// The listener is bound. `facts` prints what this model offers; it stays
-    /// in the terminal above the live screen.
+    /// The listener is bound. What this model offers and its address stay in
+    /// the terminal above the live screen.
     pub(super) async fn listening(
         mut self,
         listener: &tokio::net::TcpListener,
-        prepared: bool,
         live: Option<Live>,
-        facts: impl FnOnce(),
     ) -> Result<Serving> {
         let address = listener.local_addr().context("reading bound hf2q HTTP address")?;
         tracing::info!(addr = %address, "hf2q HTTP server listening");
@@ -72,14 +72,15 @@ impl Screen {
             None
         };
         let endpoint = format!("http://{address}");
-        if let Some(mut ui) = self.startup.take() {
-            // Not a claim that HTTP is ready; `http_ready` says that later.
-            ui.listener_bound(&endpoint, prepared);
-        }
+        // Ends the loading row.
+        drop(self.startup.take());
         if let Some(mut logs) = self.logs.take() {
             let _ = logs.finish();
         }
-        facts();
+        if let Some(live) = live.as_ref().filter(|_| !self.quiet && self.text_logs) {
+            eprintln!("\n{}\n{}\nReady: {endpoint}/v1  ·  started in {}s\n",
+                live.model, live.offer, self.started.elapsed().as_secs());
+        }
         let live = match live {
             Some(Live { model, family, offer }) => {
                 match operator_ui::start(self.mode, self.text_logs, model, family, endpoint, offer) {

@@ -62,7 +62,7 @@ with that architecture, including re-sharded and fine-tuned weights.
 
 The v0.1.40 release adds Qwen4-35B-A3B and runs Flash-1214 files from any
 publisher. Inkling 2 Mini stays behind `HF2Q_UNSAFE_EXPERIMENTS=1` and is planned
-for v0.1.42. M5 Macs on macOS 26 are untested by us.
+for v0.1.43. M5 Macs on macOS 26 are untested by us.
 
 `hf2q info` and `hf2q serve` make the same check and give the same reason. A
 missing or unusable extra, such as a drafter or a chat template, costs one line

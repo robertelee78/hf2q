@@ -21,7 +21,7 @@ use std::ffi::OsStr;
 
 use anyhow::Result;
 
-use crate::inference::models::route_default::{audit_text, Resolved, RouteAudit, AUDIT_TARGET};
+use crate::inference::models::route_default::{audit_text, Resolved, RouteAudit};
 
 use super::joint_decode_rows::AttnCores;
 use super::residency::MatvecKernels;
@@ -90,7 +90,6 @@ impl DefaultRoutes {
     /// joint step runs, whatever the switches say.
     pub(super) fn log(&self, joint_unavailable: Option<&str>) {
         tracing::info!(
-            target: AUDIT_TARGET,
             routes = %audit_text(&self.audit()),
             token_wise_step_rows =
                 token_wise_step_rows(self.tail_rows_step.value, joint_unavailable),

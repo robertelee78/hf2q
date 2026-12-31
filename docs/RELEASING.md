@@ -102,7 +102,14 @@ scripts/release_speed_check.py candidate-<run-id>/signed/hf2q-aarch64-apple-darw
 HF2Q_BIN=candidate-<run-id>/signed/hf2q-aarch64-apple-darwin OMP_BIN=<omp> scripts/omp_release_check.py <model> <new-dir>
 ```
 
-Do this for each model family the release changes. A row that is slower than
+Start every supported model family in a real terminal with that executable, and
+look at the screens it prints. They MUST look the same for every family:
+
+```bash
+HF2Q_BIN=candidate-<run-id>/signed/hf2q-aarch64-apple-darwin scripts/serve_screen_check.py <model>
+```
+
+Do the speed and omp checks for each model family the release changes. A row that is slower than
 mlx-serve, or a fault in the omp session, is fixed first or shown to the owner
 as what it is. A speed measured on another build does not count.
 

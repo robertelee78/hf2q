@@ -630,7 +630,7 @@ pub(in super::super) fn place(
     file: &GgufFile,
 ) -> Result<(Weights, Vec<Weights>, usize)> {
     if let Some(extras) = validate(file)? {
-        eprintln!("{extras}");
+        tracing::warn!("{extras}");
     }
     let mapped = file.map_tensor_data(d)?;
     let mut shared = empty(None);

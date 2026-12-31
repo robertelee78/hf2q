@@ -99,7 +99,6 @@ async fn respond(
     let ui = RequestActivity::new(
         ENTRY.arch,
         None,
-        if stream { "sse" } else { "unary" },
         req.prompt.len(),
         req.sampling.max_tokens,
     );

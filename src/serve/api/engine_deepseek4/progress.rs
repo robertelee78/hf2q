@@ -41,7 +41,7 @@ impl RequestProgress {
             max_tokens,
             "DeepSeek-V4 request started"
         );
-        operator_ui::request_started("deepseek4", id, None, mode, prompt_tokens, max_tokens);
+        operator_ui::request_started("deepseek4", id, None, prompt_tokens, max_tokens);
         Self {
             id,
             trace: None,

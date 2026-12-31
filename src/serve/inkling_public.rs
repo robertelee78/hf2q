@@ -145,7 +145,6 @@ pub(super) fn serve(
         }
     })?;
     let address = listener.local_addr()?;
-    let plain = !args.quiet;
     let mut serving = None;
     api::inkling::native::serve_public(
         args,
@@ -159,7 +158,7 @@ pub(super) fn serve(
         automatic_projector,
         &rt,
         listener,
-        |listener, model, slots, _context| {
+        |listener, model, slots, context, drafting| {
             validate_authorities()?;
             drop(progress.take());
             if let Some(lifeline) = lifeline.as_mut() {
@@ -168,13 +167,9 @@ pub(super) fn serve(
             let live = screen::Live {
                 model: model.to_owned(),
                 family: "inkling2_loop".into(),
-                offer: super::speed_line::offer(false, None, slots),
+                offer: super::speed_line::offer(drafting, Some(context), slots),
             };
-            serving = Some(rt.block_on(screen.listening(listener, true, Some(live), || {
-                if plain {
-                    eprintln!("Inkling {model}: listening on http://{address}");
-                }
-            }))?);
+            serving = Some(rt.block_on(screen.listening(listener, Some(live)))?);
             Ok(())
         },
     )

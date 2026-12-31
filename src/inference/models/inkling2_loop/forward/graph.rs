@@ -169,7 +169,7 @@ fn history(d: &MlxDevice, r: &mut KernelRegistry) -> Option<ComputePipelineState
         Ok(Some(kernel.clone()))
     };
     build(r).unwrap_or_else(|error| {
-        eprintln!(
+        tracing::warn!(
             "Inkling: long conversations are written slowly here, the fast kernel does not build: {}",
             wide::reason(&error)
         );

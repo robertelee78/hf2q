@@ -4363,31 +4363,6 @@ fn load_and_spawn_on_route(
     Ok(engine)
 }
 
-/// Run the `serve` subcommand — start the OpenAI-compatible HTTP API server.
-///
-/// ADR-005 Phase 2a iter-2 backbone: exposes `/health`, `/readyz`,
-/// `/v1/models`, `/v1/models/:id`. Chat completions + embeddings land in
-/// the next iter with the engine wiring.
-///
-/// Behavior:
-///   1. Build `ServerConfig` from CLI args + setup config.
-///   2. If `--model` is supplied, validate the GGUF header opens cleanly
-///      (fail-fast on bad weights, per Decision #15). No tensor data is
-///      read — that happens when the engine loads in iter 3.
-///   3. Build the axum router and bind the listener.
-///   4. Serve until SIGINT / SIGTERM (graceful shutdown per Decision #17).
-pub(crate) fn maybe_print_serve_banner<W: std::io::Write>(
-    info: &load_info::LoadInfo,
-    w: &mut W,
-    tty: bool,
-    quiet: bool,
-) -> std::io::Result<()> {
-    if tty && !quiet {
-        load_info::print_banner(info, w, tty)?;
-    }
-    Ok(())
-}
-
 fn direct_health_url(address: std::net::SocketAddr) -> String {
     let ip = if address.ip().is_unspecified() {
         if address.is_ipv6() {
@@ -4605,6 +4580,12 @@ pub(crate) fn load_experimental_gcd_schema(path: &Path) -> Result<String> {
     Ok(gbnf)
 }
 
+/// Run the `serve` subcommand: start the OpenAI-compatible HTTP API server.
+///
+/// 1. Build `ServerConfig` from CLI args and setup config.
+/// 2. With `--model`, open the GGUF first and stop on a bad file.
+/// 3. Load the model, build the router and bind the listener.
+/// 4. Serve until SIGINT / SIGTERM (graceful shutdown per Decision #17).
 pub fn cmd_serve(
     args: cli::ServeArgs,
     log_format: cli::LogFormat,
@@ -6183,9 +6164,6 @@ pub fn cmd_serve(
         .build()
         .context("building tokio runtime")?;
 
-    let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
-    let quiet = args.quiet;
-    let suppress_human_banner = quiet || matches!(log_format, cli::LogFormat::Json);
     let operator_ui_mode = args.operator_ui;
 
     drop(load_progress_observer);
@@ -6246,24 +6224,20 @@ pub fn cmd_serve(
                 })
             });
         let serving = screen
-            .listening(&listener, startup_engine_for_banner.is_some(), live, || {
-                let Some(engine) = startup_engine_for_banner.as_ref() else {
-                    return;
-                };
-                let mut banner_info = engine.info().clone();
-                if startup_vision_projector.is_some() {
-                    banner_info.vision_projector = startup_vision_projector.clone();
-                }
-                if let Err(error) = maybe_print_serve_banner(
-                    &banner_info,
-                    &mut std::io::stdout(),
-                    stdout_is_tty,
-                    suppress_human_banner,
-                ) {
-                    tracing::warn!(%error, "serve load banner unavailable; HTTP serving continues");
-                }
-            })
+            .listening(&listener, live)
             .await?;
+        if let Some(engine) = startup_engine_for_banner.as_ref() {
+            let mut info = engine.info().clone();
+            if startup_vision_projector.is_some() {
+                info.vision_projector = startup_vision_projector.clone();
+            }
+            // Only for `--verbose`: the facts a developer wants.
+            let mut lines = Vec::new();
+            load_info::print_banner(&info, &mut lines, false).context("describe the loaded model")?;
+            for line in String::from_utf8_lossy(&lines).lines() {
+                tracing::info!("{line}");
+            }
+        }
         // ADR-017 Closure iter-10 (2026-05-05): drop the banner-only
         // Engine clone NOW. Without this, the clone (an `Arc<EngineInner>`
         // ref) lived for the entire `rt.block_on` async block — i.e. the
