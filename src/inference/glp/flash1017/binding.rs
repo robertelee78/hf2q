@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use anyhow::{ensure, Context, Result};
 use mlx_native::ops::glp_projection::{
     dispatch_glp_projection, dispatch_glp_projection_keep_norm, dispatch_glp_projection_lifted,
-    dispatch_glp_projection_lifted_keep_norm,
 };
 use mlx_native::{DType, GraphSession, KernelRegistry, MlxBuffer, MlxDevice};
 
@@ -176,12 +175,14 @@ impl BoundStandard {
             rows,
             width,
             streams,
+            self.keep_norm,
         )
     }
 
     /// Steer what an attention output added to the four streams of `state`:
     /// `post[s] * output` in stream `s`. For directions that span the streams.
-    /// The length to keep is that of this contribution in all four streams.
+    /// This never restores a length: the author's engines show that rule for the
+    /// fold only, and restoring one here made no answer better (ADR-066 R9).
     pub(crate) fn apply_lifted_writer(
         &self,
         session: &mut GraphSession<'_>,
@@ -202,12 +203,7 @@ impl BoundStandard {
             return Ok(());
         };
         let device = session.device().clone();
-        let dispatch = if self.keep_norm {
-            dispatch_glp_projection_lifted_keep_norm
-        } else {
-            dispatch_glp_projection_lifted
-        };
-        dispatch(
+        dispatch_glp_projection_lifted(
             session,
             registry,
             &device,
@@ -229,6 +225,7 @@ impl BoundStandard {
 
     /// Recompute coefficients from the completed attention output-B, before
     /// attention HC expansion. Never reuse the fold's coefficients as input.
+    /// Restores no length, as `apply_lifted_writer`.
     pub(crate) fn apply_writer(
         &self,
         session: &mut GraphSession<'_>,
@@ -248,6 +245,7 @@ impl BoundStandard {
             rows,
             width,
             1,
+            false,
         )
     }
 
@@ -261,6 +259,7 @@ impl BoundStandard {
         rows: u32,
         width: u32,
         streams: u32,
+        keep_norm: bool,
     ) -> Result<()> {
         ensure!(
             layer < 40 && width == self.width,
@@ -273,7 +272,7 @@ impl BoundStandard {
             return Ok(());
         }
         let device = session.device().clone();
-        let dispatch = if self.keep_norm {
+        let dispatch = if keep_norm {
             dispatch_glp_projection_keep_norm
         } else {
             dispatch_glp_projection
