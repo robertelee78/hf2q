@@ -147,9 +147,8 @@ steps, disk space, speed and accuracy, with their sources, are in the
 - **By default:** drafting on, one conversation at a time, up to 262,144 tokens.
   Without drafting, four at once with up to 131,072 tokens. No wired-memory
   setting is needed.
-- **Known limits:** images do not fit. A second agent waits for its turn. The
-  slow diagnostic path is slightly less exact than llama.cpp; the default path
-  is not ([#646](https://github.com/robertelee78/hf2q/issues/646)).
+- **Known limits:** images do not fit. With drafting, a second agent waits for
+  its turn.
 - **Not tested:** macOS 26 on this Mac, and the other small Flash-1214 files
   ([#637](https://github.com/robertelee78/hf2q/issues/637)).
 

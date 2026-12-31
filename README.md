@@ -836,7 +836,8 @@ hf2q serve ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_S
   another agent's answer. With `HF2Q_DEEPSEEK41_SPECULATION=off` hf2q does not
   draft and runs four conversations at once, up to 131,072 tokens long.
 - **`--glp`** works. Images need up to 1.6 GiB more free memory than hf2q finds
-  on this Mac, so they are off.
+  on this Mac, so they are off
+  ([#647](https://github.com/robertelee78/hf2q/issues/647)).
 - **Speed** with drafting: it reads new prompts of 5,000 and 39,000 tokens at
   about 1,370 and 1,490 tokens per second, and writes 49 to 58 tokens per second
   (41 to 46 without drafting). In that conversation of 39,000 tokens a follow-up
