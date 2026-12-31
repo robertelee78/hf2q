@@ -63,6 +63,8 @@ const SPAN: usize = 256;
 fn decode_cut(layers: usize) -> bool {
     matches!(layers, 2 | 5 | 12 | 24)
 }
+/// Longer than the scores of a written token take, which is under 1 ms.
+const SCORES: std::time::Duration = std::time::Duration::from_millis(3);
 
 // The most rows one writing graph holds: a lane checks at most its pending
 // token and five guesses, and lanes share a graph only up to this many rows.
@@ -723,8 +725,11 @@ impl Flash1017 {
                 && start + 2 <= context
                 && !keeps_point
                 && matches!(
-                    cfg.layer_plans.first(),
-                    Some(LayerPlan::Flash1017 { attention: None, .. })
+                    cfg.layer_plans.get(..2),
+                    Some([
+                        LayerPlan::Flash1017 { attention: None, .. },
+                        LayerPlan::Flash1017 { attention: None, .. },
+                    ])
                 )
                 && matches!(extra.engram.layers(), &[1, later] if later > 2)
         });
@@ -847,9 +852,22 @@ impl Flash1017 {
             lead?;
             tail?;
             prepared?;
-        } else if let Some(ahead) = started.filter(|_| encoded.is_ok()) {
+        } else if let Some(mut ahead) = started.filter(|_| encoded.is_ok()) {
             // Read this token's scores while the GPU goes on with the next.
+            let scores = first.pop().context("missing scores command")?;
             drain_prefix(first)?;
+            scores.watch_until_completed(SCORES)?;
+            scores.accumulate_gpu_busy();
+            // Send layer one for the likely token before sampling.
+            let likely = [ahead.token()?];
+            if let Some(ids) = spare.get_mut(..extra.engram.output_len(1)?) {
+                let columns = extra.engram.columns_per_layer();
+                append.preview_text(&likely, ids)?;
+                let mut read = self.reader.prefetch_decode(ids)?;
+                let width = columns * extra.engram_head_dim as usize;
+                ahead.next.send(read.first_table(columns, 2 * columns)?, width)?;
+                read.park();
+            }
             scratch.ahead = Some(ahead);
         } else {
             // A failed gather still owns the first command. Drain all
@@ -1174,16 +1192,23 @@ impl<'a> Encode<'a, '_> {
             Gather::Ready(rows) => rows,
             Gather::AfterFirst(reader, ids) => match extra.engram.layers() {
                 &[now, later] => {
-                    both = Some((now as usize, later as usize, reader.prefetch_decode(ids)?));
+                    // The read may have begun before this token was sampled.
+                    let read = match reader.resumes(ids) {
+                        true => reader.resume()?,
+                        false => reader.prefetch_decode(ids)?,
+                    };
+                    both = Some((now as usize, later as usize, read));
                     &[]
                 }
                 _ => reader.prefetch_decode(ids)?.wait()?,
             },
         };
-        if let Some(led) = led {
-            let (_, _, read) = both.as_mut().context("no table for a token started early")?;
-            let rows = read.first_table(columns, 2 * columns)?;
-            let (next, command) = led.submit(rows, width)?;
+        if let Some(mut led) = led {
+            if !led.sent() {
+                let (_, _, read) = both.as_mut().context("no table for a token started early")?;
+                led.send(read.first_table(columns, 2 * columns)?, width)?;
+            }
+            let (next, command) = led.into_sent()?;
             state = next;
             first.push(command);
             start_layer = 2;
@@ -1233,10 +1258,22 @@ impl<'a> Encode<'a, '_> {
                 cropped.as_ref().or(text_mask),
                 fuse,
             )?;
-            if overlap && if prompt { layer == 0 } else { decode_cut(layer + 1) } {
+            // Layers zero and one run ahead of a written token. The next one
+            // goes out alone, so that it arrives before they end.
+            let cut = match prompt {
+                true => layer == 0,
+                false => decode_cut(layer + 1) || (self.rows == 1 && layer == 2),
+            };
+            if overlap && cut {
                 first.extend(prefix.take());
                 *prefix = self.submit_layer_prefix()?;
             }
+        }
+        if overlap && !prompt && self.rows == 1 {
+            // The host sleeps until the layers are done and then watches for
+            // the end of the scores, which are a short command of their own.
+            first.extend(prefix.take());
+            *prefix = self.submit_layer_prefix()?;
         }
         self.logits(&state, pass, step).map(Some)
     }

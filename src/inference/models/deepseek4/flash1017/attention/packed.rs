@@ -73,10 +73,7 @@ impl<'a> Encode<'a, '_> {
                     width < 16_384
                 };
                 match self.rows {
-                    1 => {
-                        (short || (40_961..=73_728).contains(&(self.start + 1)))
-                            && mlx_native::tuned_m5(&self.device.name())
-                    }
+                    1 => mlx_native::tuned_m5(&self.device.name()),
                     // Verified rows are packed on a tuned M5 only. Up to
                     // four also defer beside the gathered selection.
                     2..=6 => short || (reuse && self.rows <= 4),

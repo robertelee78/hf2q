@@ -3,7 +3,8 @@
 //! it runs for the most likely next token while the host still reads the
 //! scores. It is used only if the sampler takes that token; otherwise it is
 //! undone. The text never depends on it. The host prepares layer one as well
-//! and sends it once the table's rows for the real token are in place.
+//! and sends it with the table's rows for that token before it samples: the
+//! GPU starts a command only some 0.2 ms after the host has sent it.
 use super::*;
 use crate::inference::models::deepseek4::cache::flash1017::arena::Cursor;
 use mlx_native::ops::argmax::dispatch_argmax_f32;
@@ -51,18 +52,49 @@ impl Drop for Running {
 pub(super) struct Prepared {
     pub(super) state: MlxBuffer,
     rows: MlxBuffer,
-    commands: mlx_native::CommandEncoder,
+    commands: Option<mlx_native::CommandEncoder>,
+    sent: Running,
 }
 
 impl Prepared {
-    pub(super) fn submit(
-        mut self,
-        rows: &[half::bf16],
-        width: usize,
-    ) -> Result<(MlxBuffer, mlx_native::CommandEncoder)> {
+    pub(super) fn sent(&self) -> bool {
+        self.sent.0.is_some()
+    }
+
+    pub(super) fn send(&mut self, rows: &[half::bf16], width: usize) -> Result<()> {
+        let mut commands = self.commands.take().context("layer one was sent before")?;
         gather::upload(&mut self.rows, rows, 0, width)?;
-        self.commands.commit();
-        Ok((self.state, self.commands))
+        commands.commit();
+        self.sent = Running(Some(commands));
+        Ok(())
+    }
+
+    pub(super) fn into_sent(self) -> Result<(MlxBuffer, mlx_native::CommandEncoder)> {
+        let command = self.sent.into_command().context("layer one was not sent")?;
+        Ok((self.state, command))
+    }
+}
+
+/// The one row of a layer's window that a step overwrites.
+struct Overwritten {
+    window: MlxBuffer,
+    at: usize,
+    old: Vec<u16>,
+}
+
+impl Overwritten {
+    fn save(storage: &Storage, layer: usize, start: usize) -> Result<Self> {
+        let buffers = storage.layer(layer, start + 1)?;
+        let window = buffers.attention_kv.clone();
+        let at = (buffers.window_offset + start % ced::WINDOW) * attention::DIM;
+        let old = window.as_slice::<u16>()?[at..at + attention::DIM].to_vec();
+        Ok(Self { window, at, old })
+    }
+
+    fn restore(mut self) -> Result<()> {
+        let row = self.at..self.at + self.old.len();
+        self.window.as_mut_slice::<u16>()?[row].copy_from_slice(&self.old);
+        Ok(())
     }
 }
 
@@ -75,15 +107,17 @@ pub(super) struct Ahead {
     pub(super) rotary: Rotary,
     pub(super) invalid: MlxBuffer,
     pub(super) cursor: Cursor,
-    /// The one row of the conversation that the layer overwrites.
-    window: MlxBuffer,
-    at: usize,
-    old: Vec<u16>,
+    windows: [Overwritten; 2],
 }
 
 impl Ahead {
     pub(super) fn of(self, slot: usize) -> Self {
         Self { slot, ..self }
+    }
+
+    /// The token that the early layers are for, once the scores are ready.
+    pub(super) fn token(&self) -> Result<u32> {
+        Ok(self.embedding.ids.as_slice::<u32>()?[0])
     }
 
     /// The step that would follow with `token`. The host has read the scores,
@@ -99,8 +133,10 @@ impl Ahead {
 
     pub(super) fn undo(mut self) -> Result<()> {
         self.command.finish()?;
-        let row = self.at..self.at + self.old.len();
-        self.window.as_mut_slice::<u16>()?[row].copy_from_slice(&self.old);
+        self.next.sent.finish()?;
+        for window in self.windows {
+            window.restore()?;
+        }
         Ok(())
     }
 }
@@ -158,10 +194,11 @@ impl Encode<'_, '_> {
         )?;
         commands.extend(self.submit_layer_prefix()?);
 
-        let buffers = storage.layer(0, start + 1)?;
-        let window = buffers.attention_kv.clone();
-        let at = (buffers.window_offset + start % ced::WINDOW) * attention::DIM;
-        let old = window.as_slice::<u16>()?[at..at + attention::DIM].to_vec();
+        // The current step writes another row of these windows.
+        let windows = [
+            Overwritten::save(storage, 0, start)?,
+            Overwritten::save(storage, 1, start)?,
+        ];
         let rotary = Rotary::for_forward(self.device, self.cfg, start, 1, true)?;
         let invalid = self.device.alloc_buffer(4, DType::U32, vec![1])?;
         let mut pass = arena.begin_forward(start, 1)?;
@@ -243,14 +280,13 @@ impl Encode<'_, '_> {
             next: Prepared {
                 state,
                 rows,
-                commands,
+                commands: Some(commands),
+                sent: Running::default(),
             },
             rotary,
             invalid,
             cursor,
-            window,
-            at,
-            old,
+            windows,
         })
     }
 }
