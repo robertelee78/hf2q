@@ -870,15 +870,23 @@ impl Flash1017 {
             drain_prefix(first)?;
             scores.watch_until_completed(awake(&device))?;
             scores.accumulate_gpu_busy();
-            // Send layer one for the likely token before sampling.
-            let likely = [ahead.token()?];
-            if let Some(ids) = spare.get_mut(..extra.engram.output_len(1)?) {
-                let columns = extra.engram.columns_per_layer();
-                append.preview_text(&likely, ids)?;
-                let mut read = self.reader.prefetch_decode(ids)?;
-                let width = columns * extra.engram_head_dim as usize;
-                ahead.next.send(read.first_table(columns, 2 * columns)?, width)?;
-                read.park();
+            // Send layer one for the likely token before sampling. This
+            // token is complete: if that fails, the next step reads the rows
+            // itself, and reports what is wrong if it needs them.
+            let early = (|| -> Result<()> {
+                let likely = [ahead.token()?];
+                if let Some(ids) = spare.get_mut(..extra.engram.output_len(1)?) {
+                    let columns = extra.engram.columns_per_layer();
+                    append.preview_text(&likely, ids)?;
+                    let mut read = self.reader.prefetch_decode(ids)?;
+                    let width = columns * extra.engram_head_dim as usize;
+                    ahead.next.send(read.first_table(columns, 2 * columns)?, width)?;
+                    read.park();
+                }
+                Ok(())
+            })();
+            if let Err(error) = early {
+                tracing::debug!(%error, "rows for the likely next token were not read early");
             }
             scratch.ahead = Some(ahead);
         } else {

@@ -62,8 +62,9 @@ impl Prepared {
     }
 
     pub(super) fn send(&mut self, rows: &[half::bf16], width: usize) -> Result<()> {
-        let mut commands = self.commands.take().context("layer one was sent before")?;
+        // The commands stay here if the rows cannot be copied.
         gather::upload(&mut self.rows, rows, 0, width)?;
+        let mut commands = self.commands.take().context("layer one was sent before")?;
         commands.commit();
         self.sent = Running(Some(commands));
         Ok(())
