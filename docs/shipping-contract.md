@@ -144,9 +144,9 @@ steps, disk space, speed and accuracy, with their sources, are in the
 - **File:** the 104 GB IQ1_S build of
   `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`. Its n-gram table is read
   from the SSD.
-- **By default:** drafting on, one conversation at a time, up to 131,072 tokens.
-  `--ctx 262144` allows longer ones without drafting. No wired-memory setting
-  is needed.
+- **By default:** drafting on, one conversation at a time, up to 262,144 tokens.
+  Without drafting, four at once with up to 131,072 tokens. No wired-memory
+  setting is needed.
 - **Known limits:** images do not fit. A second agent waits for its turn. The
   slow diagnostic path is slightly less exact than llama.cpp; the default path
   is not ([#646](https://github.com/robertelee78/hf2q/issues/646)).
