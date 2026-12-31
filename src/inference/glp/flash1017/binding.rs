@@ -175,6 +175,7 @@ impl BoundStandard {
             rows,
             width,
             streams,
+            self.keep_norm,
         )
     }
 
@@ -224,6 +225,7 @@ impl BoundStandard {
 
     /// Recompute coefficients from the completed attention output-B, before
     /// attention HC expansion. Never reuse the fold's coefficients as input.
+    /// Restores no length, as `apply_lifted_writer`.
     pub(crate) fn apply_writer(
         &self,
         session: &mut GraphSession<'_>,
@@ -243,6 +245,7 @@ impl BoundStandard {
             rows,
             width,
             1,
+            false,
         )
     }
 
@@ -256,6 +259,7 @@ impl BoundStandard {
         rows: u32,
         width: u32,
         streams: u32,
+        keep_norm: bool,
     ) -> Result<()> {
         ensure!(
             layer < 40 && width == self.width,
@@ -268,7 +272,7 @@ impl BoundStandard {
             return Ok(());
         }
         let device = session.device().clone();
-        let dispatch = if self.keep_norm {
+        let dispatch = if keep_norm {
             dispatch_glp_projection_keep_norm
         } else {
             dispatch_glp_projection
