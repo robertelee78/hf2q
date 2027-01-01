@@ -50,8 +50,10 @@ impl Default for JointSpec {
 const PAUSE: std::ops::RangeInclusive<u8> = 8..=32;
 
 /// What a request is believed to gain before it was tried, in tokens a round.
-/// One round says little: a look takes the few rounds that use this up.
+/// One round says little: a look takes the few rounds that use this up, so no
+/// round counts for more than `POOR` against it.
 const HOPE: f32 = 0.1;
+const POOR: f32 = -0.5;
 
 impl JointSpec {
     /// Wall time of the shared steps this request decoded in. For the log
@@ -109,7 +111,7 @@ impl JointSpec {
     /// This request's part of a round that several agents share.
     pub(in crate::serve::api) fn share(&mut self, block: &mut Block, (depth, worth): (usize, f32)) {
         block.depth = depth;
-        self.worth = 0.85 * self.worth + 0.15 * worth;
+        self.worth = 0.85 * self.worth + 0.15 * worth.max(POOR);
         if self.worth < 0. {
             self.pause = (2 * self.pause).clamp(*PAUSE.start(), *PAUSE.end());
             self.rest = self.pause;
