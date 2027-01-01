@@ -7,7 +7,7 @@ pub(super) enum LayerRows<'a> {
     // This layer's table, uploaded by an interrupted prompt.
     Retained(&'a MlxBuffer),
     Deferred(&'a mut TailRows),
-    // Both uploads are already populated before an earlier group submits.
+    // Populated before the command that reads it is submitted.
     Prepared(&'a TailRows),
 }
 
@@ -23,14 +23,10 @@ impl TailRows {
         Ok(())
     }
 
-    pub(super) fn fill(&mut self, selected: &[half::bf16], width: usize) -> Result<()> {
-        for (slot, buffer) in self.0.iter_mut().enumerate() {
-            let buffer = buffer
-                .as_mut()
-                .context("missing verification Engram binding")?;
-            upload(buffer, selected, slot, width)?;
-        }
-        Ok(())
+    /// The rows of one table.
+    pub(super) fn fill(&mut self, slot: usize, selected: &[half::bf16], width: usize) -> Result<()> {
+        let buffer = self.0[slot].as_mut().context("missing verification Engram binding")?;
+        upload(buffer, selected, slot, width)
     }
 }
 

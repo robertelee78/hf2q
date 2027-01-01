@@ -21,7 +21,6 @@ impl Block {
     }
 }
 
-#[derive(Default)]
 pub(in crate::serve::api) struct JointSpec {
     policy: Policy,
     rounds: Rounds,
@@ -33,9 +32,26 @@ pub(in crate::serve::api) struct JointSpec {
     pause: u8,
 }
 
+impl Default for JointSpec {
+    fn default() -> Self {
+        Self {
+            policy: Policy::default(),
+            rounds: Rounds::default(),
+            odds: [0.; 5],
+            worth: HOPE,
+            rest: 0,
+            pause: 0,
+        }
+    }
+}
+
 /// After a pause the text may have become easier to guess. Each fruitless
 /// look makes the next pause longer.
 const PAUSE: std::ops::RangeInclusive<u8> = 8..=32;
+
+/// What a request is believed to gain before it was tried, in tokens a round.
+/// One round says little: a look takes the few rounds that use this up.
+const HOPE: f32 = 0.1;
 
 impl JointSpec {
     /// Wall time of the shared steps this request decoded in. For the log
@@ -93,11 +109,12 @@ impl JointSpec {
     /// This request's part of a round that several agents share.
     pub(in crate::serve::api) fn share(&mut self, block: &mut Block, (depth, worth): (usize, f32)) {
         block.depth = depth;
-        self.worth = (0.7 * self.worth + 0.3 * worth).max(-0.2);
+        self.worth = 0.85 * self.worth + 0.15 * worth;
         if self.worth < 0. {
             self.pause = (2 * self.pause).clamp(*PAUSE.start(), *PAUSE.end());
             self.rest = self.pause;
-        } else {
+            self.worth = HOPE;
+        } else if self.worth > HOPE {
             self.pause = 0;
         }
     }

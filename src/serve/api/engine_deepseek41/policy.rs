@@ -107,30 +107,40 @@ pub(super) fn solo(confidence: &[f32], leads: &[f32], cost: &RoundCost) -> usize
     depth
 }
 
+/// Most guesses in one round: five for each of four agents.
+const GUESSES: usize = 20;
+
 /// What a round costs agents that write together. Every guess delays all of
 /// them, and so does running the drafter. Learned on this Mac like
 /// [`RoundCost`], and like it only a matter of speed.
 pub(in crate::serve::api) struct SharedCost {
     /// Milliseconds of drafting for each number of agents drafted for.
     draft: [f32; 4],
-    /// Milliseconds of a round without guesses, by number of agents. Such a
-    /// round has a graph of its own, which a single guess gives up.
-    plain: [f32; 4],
-    /// Rounds with guesses, by number of agents: decayed sums of 1, x, x*x,
-    /// ms and x*ms, where x is the number of guesses of all agents.
-    verify: [[f32; 5]; 4],
+    /// Rounds by number of agents and of their guesses: decayed count and sum
+    /// of milliseconds. The time has steps where the rows of a round outgrow
+    /// a kernel, so a line does not describe it.
+    verify: [[[f32; 2]; GUESSES + 1]; 4],
+    /// Tokens per millisecond lately, by number of agents.
+    rate: [f32; 4],
 }
 
 impl Default for SharedCost {
     fn default() -> Self {
-        // Measured on M5 Ultra: a round before its guesses, and what each adds.
-        const FIRST: [[f32; 2]; 4] = [[18., 4.], [24., 5.], [28.5, 5.3], [30.5, 6.4]];
+        // Measured on M5 Ultra: a round without guesses, a round with guesses
+        // before the first one, and what each adds. Rows after the twelfth
+        // need a second pass.
+        const FIRST: [[f32; 3]; 4] = [[18., 18., 4.], [24., 22.3, 3.9], [28., 27.3, 3.9], [31.3, 32., 3.9]];
+        const SECOND: f32 = 11.;
         Self {
-            draft: [4.1, 6.1, 10., 14.],
-            plain: [18., 24., 30.5, 33.],
-            verify: FIRST.map(|[base, each]| {
-                [2., 8., 64., 2. * base + 8. * each, 8. * base + 64. * each]
+            draft: [4., 5.8, 7.1, 8.],
+            verify: std::array::from_fn(|i| {
+                let [plain, base, each] = FIRST[i];
+                std::array::from_fn(|x| {
+                    let second = if i + 1 + x > 12 { SECOND } else { 0. };
+                    [1., if x == 0 { plain } else { base + each * x as f32 + second }]
+                })
             }),
+            rate: std::array::from_fn(|i| (i + 1) as f32 / FIRST[i][0]),
         }
     }
 }
@@ -141,78 +151,74 @@ impl SharedCost {
         agents: usize,
         drafted: usize,
         guesses: usize,
+        tokens: usize,
         draft: std::time::Duration,
         verify: std::time::Duration,
     ) {
-        let ms = verify.as_secs_f32() * 1e3;
+        let (draft, verify) = (draft.as_secs_f32() * 1e3, verify.as_secs_f32() * 1e3);
         if let Some(mean) = drafted.checked_sub(1).and_then(|i| self.draft.get_mut(i)) {
-            *mean += 0.05 * (draft.as_secs_f32() * 1e3 - *mean);
+            *mean += 0.05 * (draft - *mean);
         }
-        let plain = &mut self.plain[agents - 1];
-        if guesses == 0 {
-            // One that waited for something else moves the mean only so far.
-            *plain += 0.05 * (ms.min(2. * *plain) - *plain);
-            return;
+        // A round that waited for something else says nothing about guesses.
+        let usual = self.cost(agents, guesses);
+        let ms = verify.min(2. * usual);
+        // Another Mac is slower or faster at every length: what one round
+        // shows is news about the others as well.
+        let news = 0.05 * (ms / usual - 1.);
+        for bin in &mut self.verify[agents - 1] {
+            bin[1] *= 1. + news;
         }
-        let x = guesses as f32;
-        let (base, each) = self.verify(agents);
-        if self.verify[agents - 1][0] > 20. && ms > 2. * (base + each * x) {
-            return;
-        }
-        for (sum, add) in self.verify[agents - 1].iter_mut().zip([1., x, x * x, ms, x * ms]) {
-            *sum = *sum * 0.98 + add;
-        }
+        let bin = &mut self.verify[agents - 1][guesses.min(GUESSES)];
+        *bin = [bin[0] * 0.95 + 1., bin[1] * 0.95 + ms];
+        let rate = &mut self.rate[agents - 1];
+        *rate += 0.03 * (tokens as f32 / (draft + ms) - *rate);
     }
 
-    /// A round with guesses before the first one, and what each one adds.
-    fn verify(&self, agents: usize) -> (f32, f32) {
-        let [n, x, xx, y, xy] = self.verify[agents - 1];
-        // Rounds of one length only keep the first slope.
-        let each = ((n * xy - x * y) / (n * xx - x * x).max(0.1)).clamp(0.5, 100.);
-        (((y - each * x) / n).max(1.), each)
+    /// Milliseconds of a round with this many guesses.
+    fn cost(&self, agents: usize, guesses: usize) -> f32 {
+        let [count, ms] = self.verify[agents - 1][guesses.min(GUESSES)];
+        ms / count
     }
 
     /// The number of guesses for each agent that gives all of them together
-    /// the most tokens per ms, and what drafting for the agent was worth in
-    /// tokens, against writing without. `free` counts guesses that were copied
-    /// from the text and are checked anyway.
+    /// the most tokens for the time, and what drafting for the agent was worth
+    /// in tokens, against writing without. `free` counts guesses that were
+    /// copied from the text and are checked anyway.
     pub(in crate::serve::api) fn share(
         &self,
         agents: usize,
         free: usize,
         odds: &[Option<[f32; 5]>; 4],
     ) -> [(usize, f32); 4] {
-        let (base, each) = self.verify(agents);
         let drafted = odds.iter().flatten().count();
         let drafting = drafted.checked_sub(1).map_or(0., |i| self.draft[i]);
-        let mut tokens = (agents + free) as f32;
-        let mut ms = base + drafting + each * free as f32;
-        let mut depth = [0; 4];
+        let usual = self.cost(agents, free);
+        // A millisecond is worth the tokens it gives in other rounds.
+        let plain = agents as f32 / self.cost(agents, 0);
+        let rate = self.rate[agents - 1].max(plain);
+        let (mut depth, mut best, mut most) = ([0; 4], [0; 4], 0.);
+        let (mut tokens, mut guesses) = (0., free);
         // The odds of an agent only fall, so the best guess left is always
         // the next one of some agent.
-        loop {
-            let next = (0..4)
-                .filter_map(|i| Some((i, *odds[i].as_ref()?.get(depth[i])?)))
-                .max_by(|a, b| a.1.total_cmp(&b.1));
-            let Some((i, chance)) = next.filter(|(_, chance)| chance * ms > tokens * each) else {
-                break;
-            };
+        while let Some((i, chance)) = (0..4)
+            .filter_map(|i| Some((i, *odds[i].as_ref()?.get(depth[i])?)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|(_, chance)| *chance > 0.)
+        {
             depth[i] += 1;
+            guesses += 1;
             tokens += chance;
-            ms += each;
+            let gain = tokens - rate * (self.cost(agents, guesses) - usual);
+            if gain > most {
+                (best, most) = (depth, gain);
+            }
         }
-        let usual = self.plain[agents - 1];
-        let plain = agents as f32 / usual;
-        if free == 0 && tokens * (usual + drafting) <= agents as f32 * ms {
-            depth = [0; 4];
-        }
-        let guessing = depth.iter().filter(|&&d| d > 0).count().max(1) as f32;
+        let total: usize = best.iter().sum();
+        let each = (self.cost(agents, free + total) - usual) / total.max(1) as f32;
         let one = drafting / drafted.max(1) as f32;
-        let first = (base - usual).max(0.) / guessing;
         std::array::from_fn(|i| {
-            let gain: f32 = odds[i].iter().flat_map(|o| &o[..depth[i]]).sum();
-            let extra = if depth[i] > 0 { first + each * depth[i] as f32 } else { 0. };
-            (depth[i], gain - plain * (one + extra))
+            let gain: f32 = odds[i].iter().flat_map(|o| &o[..best[i]]).sum();
+            (best[i], gain - plain * (one + each * best[i] as f32))
         })
     }
 }
