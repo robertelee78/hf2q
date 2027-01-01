@@ -123,9 +123,7 @@ impl Schedule<'_, '_> {
         let held = |a: &Active| self.held.iter().find(|h| h.0 == a.place.slot).map_or(0, |h| h.1);
         let lane = &mut *self.lane;
         let parts = lane.graph.parts();
-        // Prompts that share a window end it at their marks.
-        let inside = lane.graph.keeps() && self.active.iter().filter(|a| a.left() > 0).count() == 1;
-        let demand: Vec<_> = self
+        let mut demand: Vec<_> = self
             .active
             .iter()
             .map(|a| match a.left() {
@@ -133,7 +131,7 @@ impl Schedule<'_, '_> {
                 0 => Demand::Decode(1 + a.place.proposals.len()),
                 _ => Demand::Prefill(
                     a.place.cursor - a.place.cached,
-                    lane.conversations.slot(a.place.slot).prefill_rows(a.place.cursor, a.left(), inside),
+                    lane.conversations.slot(a.place.slot).prefill_rows(a.place.cursor, a.left(), false),
                     a.left(),
                 ),
             })
@@ -144,6 +142,18 @@ impl Schedule<'_, '_> {
             true => self.active.iter().map(held).collect(),
             false => allot(&demand, first, self.pace.owes(), parts, most)?,
         };
+        // Prompts that share a window end it at their marks. One that has it
+        // alone reads on, and the graph keeps the state at the mark.
+        if let (false, true, Some(i)) = (resumed, lane.graph.keeps(), only(&grants)) {
+            let a = &self.active[i];
+            if let Demand::Prefill(_, rows, left) = &mut demand[i] {
+                *rows = lane.conversations.slot(a.place.slot).prefill_rows(a.place.cursor, *left, true);
+                let further = allot(&demand, first, self.pace.owes(), parts, most)?;
+                if only(&further) == Some(i) {
+                    grants = further;
+                }
+            }
+        }
         let answers = demand.iter().zip(&grants);
         let answer = answers.into_iter().any(|(d, &n)| matches!(d, Demand::Decode(_)) && n > 0);
         if !answer {
@@ -426,4 +436,10 @@ pub(super) fn run(
         tracing::error!("Qwen4 worker stopped: {error:#}");
         crate::serve::operator_ui::engine_unhealthy(format!("Qwen4 worker stopped: {error:#}"));
     })
+}
+
+/// The lane that has the window alone.
+fn only(grants: &[usize]) -> Option<usize> {
+    let mut lanes = (0..grants.len()).filter(|&i| grants[i] > 0);
+    lanes.next().filter(|_| lanes.next().is_none())
 }
