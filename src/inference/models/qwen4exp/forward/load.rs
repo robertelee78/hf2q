@@ -251,18 +251,18 @@ fn bank(file: &Gguf, device: &MlxDevice, b: &ExpertBank) -> Result<Bank> {
     })
 }
 
-/// A matrix that reads all residual streams, as four matrices of one stream
-/// each. It takes the place of the stored one.
+/// A matrix that reads several streams of 2048 numbers, as one matrix for each
+/// stream. It takes the place of the stored one.
 fn by_stream(device: &MlxDevice, full: Lin) -> Result<Lin> {
-    let width = full.width / 4;
+    let (width, parts) = (2048, full.width / 2048);
     let part = bytes(full.ty, 1, width);
-    let size = 4 * full.rows * part;
+    let size = parts * full.rows * part;
     let kind = full.data.dtype();
     let mut data = device.alloc_buffer(size, kind, vec![size / kind.size_of()])?;
     let from: &[u8] = full.data.as_slice()?;
     let to = data.as_mut_slice::<u8>()?;
     for (i, part) in from[..size].chunks_exact(part).enumerate() {
-        let at = (i % 4 * full.rows + i / 4) * part.len();
+        let at = (i % parts * full.rows + i / parts) * part.len();
         to[at..][..part.len()].copy_from_slice(part);
     }
     Ok(Lin { data, width, wide: None, ..full })
@@ -402,7 +402,7 @@ impl Source {
                         .map(|m| {
                             let lin = matrix(part.file, device, m)?;
                             // No other matrix is that wide, only vectors.
-                            let all = m.rows > 1 && m.width == 4 * 2048;
+                            let all = m.rows > 1 && m.width == 4 * 2048 || m.key == super::trail::INPUT;
                             Ok((m.key, if all { by_stream(device, lin)? } else { lin }))
                         })
                         .collect::<Result<_>>()?,
