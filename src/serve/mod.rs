@@ -33,6 +33,7 @@ pub mod header;
 mod info;
 mod info_catalog;
 mod info_report;
+pub(crate) mod images_line;
 mod inkling_public;
 mod screen;
 mod speed_line;
@@ -4991,7 +4992,11 @@ pub fn cmd_serve(
         drop(report);
         drop(cache_guard);
         for warning in &resolved.warnings {
-            say_start_warning(warning);
+            if text_only_reason(warning).is_some() {
+                images_line::off(warning.strip_prefix("Images: off; ").unwrap_or(warning));
+            } else {
+                tracing::warn!("{warning}");
+            }
             if let Some(reason) = text_only_reason(warning) {
                 emit_startup_event(
                     chat_startup_progress.as_mut(),
@@ -5038,7 +5043,7 @@ pub fn cmd_serve(
         if args.planning.experimental_qwen4_ple.is_some() {
             if let Some(path) = args.mmproj.as_deref().filter(|_| automatic_mmproj) {
                 if let Err(error) = crate::models::vit::qwen4::Projector::open(path) {
-                    tracing::warn!("Images: off; {}: {error:#}", path.display());
+                    images_line::off(&format!("{}: {error:#}", path.display()));
                     args.mmproj = None;
                 }
             }
@@ -5064,10 +5069,12 @@ pub fn cmd_serve(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    automatic_projector_fallback = Some((
-                        error,
-                        startup_progress::TextOnlyReason::ProjectorUnavailable,
-                    ));
+                    let reason = if images_line::absent(&format!("{error:#}")) {
+                        startup_progress::TextOnlyReason::NoProjector
+                    } else {
+                        startup_progress::TextOnlyReason::ProjectorUnavailable
+                    };
+                    automatic_projector_fallback = Some((error, reason));
                 }
             }
         }
@@ -5127,7 +5134,7 @@ pub fn cmd_serve(
         {
             let companion_warning = automatic_projector_fallback.is_some();
             if let Some((error, _)) = automatic_projector_fallback.take() {
-                say_start_warning(&format!("Images: off; {error:#}"));
+                images_line::off(&format!("{error:#}"));
             }
             return inkling_public::serve(
                 &args,
@@ -5161,9 +5168,9 @@ pub fn cmd_serve(
     if let Some((error, reason)) = automatic_projector_fallback {
         match &reason {
             startup_progress::TextOnlyReason::ProjectorPairRejected => {
-                tracing::warn!(%error, "automatic mmproj pair lock rejected; continuing text-only");
+                images_line::off(&format!("the projector does not match the model: {error:#}"));
             }
-            _ => say_start_warning(&format!("Images: off; {error:#}")),
+            _ => images_line::off(&format!("{error:#}")),
         }
         emit_startup_event(
             chat_startup_progress.as_mut(),
@@ -6107,7 +6114,7 @@ pub fn cmd_serve(
     let (mmproj, startup_vision_projector) = match load_startup_mmproj() {
         Ok(loaded) => loaded,
         Err(error) if automatic_mmproj => {
-            tracing::warn!(%error, "automatic mmproj rejected; continuing text-only");
+            images_line::off(&format!("the projector could not be loaded: {error:#}"));
             emit_startup_event(
                 chat_startup_progress.as_mut(),
                 screen.startup.as_mut(),
@@ -6127,6 +6134,9 @@ pub fn cmd_serve(
                 startup_progress::StartupEvent::ProjectorReady {
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     picture_bytes: mmproj.vision_cache.byte_budget() as u64,
+                    filename: args.mmproj.as_deref().and_then(|path| path.file_name())
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
                 },
             );
         }
@@ -6592,20 +6602,12 @@ fn named_projector(
     Ok(named.map(api::engine_deepseek41::ProjectorPath::Named))
 }
 
-/// A missing projector is a fact, every other reason a warning.
-fn say_start_warning(warning: &str) {
-    let line = warning.strip_suffix("; serving text-only").unwrap_or(warning);
-    if line.starts_with("Images: off; no projector") {
-        tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "{line}");
-    } else {
-        tracing::warn!("{line}");
-    }
-}
-
 fn text_only_reason(warning: &str) -> Option<startup_progress::TextOnlyReason> {
     warning.contains("serving text-only").then(|| {
         if warning.contains("pair preflight") || warning.contains("pair lock") {
             startup_progress::TextOnlyReason::ProjectorPairRejected
+        } else if images_line::absent(warning) {
+            startup_progress::TextOnlyReason::NoProjector
         } else {
             startup_progress::TextOnlyReason::ProjectorUnavailable
         }

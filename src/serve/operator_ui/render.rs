@@ -130,13 +130,13 @@ pub(super) fn render_request(request: &RequestView, width: usize) -> String {
                 _ => String::new(),
             };
             format!(
-                "completion {:>5}/{:<5}{thinking}  ·  prompt {} cache {}  ·  {:>5.1} tok/s  ·  elapsed {}",
+                "completion {:>5}/{:<5}  ·  {:>5.1} tok/s  ·  elapsed {}{thinking}  ·  prompt {} cache {}",
                 request.generated_tokens,
                 request.max_tokens,
+                request.rate,
+                format_duration(request.started.elapsed()),
                 request.prompt_tokens,
                 request.cached_tokens,
-                request.rate,
-                format_duration(request.started.elapsed())
             )
         }
         Phase::Queued => format!(

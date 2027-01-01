@@ -104,11 +104,12 @@ pub(super) fn brief(text: &str) -> String {
     if let Some((head, _)) = text.split_once("some fast kernels are off (") {
         return format!("{head}some fast kernels are off for this file; `hf2q info` says why");
     }
-    let cause = text.find(" (DFlash2 is off: ").or_else(|| text.find(" (the target has neither "));
-    match cause {
-        Some(end) => format!("{}; `hf2q info` says why", &text[..end]),
-        None => text.to_owned(),
+    // A target's identity and shapes help nobody here; a setting to change does.
+    if let Some((head, _)) = text.split_once("the target has neither ") {
+        let head = head.trim_end_matches("DFlash2 is off: ").trim_end_matches(" (");
+        return format!("{head}; `hf2q info` says why");
     }
+    text.to_owned()
 }
 
 /// What a user gets, for the ready screen.
