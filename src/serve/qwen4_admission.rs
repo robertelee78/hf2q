@@ -379,15 +379,20 @@ fn admit(
         // smaller windows.
         let long = matrix_units && context > forward::WINDOW;
         let several = long && slots > 1;
-        let mut windows = vec![(forward::WINDOW, false)];
+        // Parked conversations also borrow from slots that are not full, so
+        // workspaces may take most of what is set aside for them alone before
+        // less free memory changes how prompts are read.
+        let most = stash - stash / 4;
+        let mut windows = vec![(forward::WINDOW, false, 0)];
         if several {
-            windows.insert(0, (forward::WINDOW, true));
+            windows.insert(0, (forward::WINDOW, true, most.min(plan::BESIDE)));
         }
         if long {
-            windows.insert(0, (forward::LONG, several));
+            windows.insert(0, (forward::LONG, several, most));
+            windows.insert(0, (forward::LONG, several, 0));
         }
         let windows = &windows;
-        for (&weights, &(window, parts)) in weights.iter().flat_map(|w| windows.iter().map(move |n| (w, n))) {
+        for (&weights, &(window, parts, lent)) in weights.iter().flat_map(|w| windows.iter().map(move |n| (w, n))) {
             let candidate = Candidate {
                 profile: Profile {
                     weights,
@@ -400,12 +405,7 @@ fn admit(
                     slots,
                     kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
                     media: media(slots as usize),
-                    // The second workspace takes its place, so that a little
-                    // less free memory does not change how prompts are read.
-                    stash: match parts && window == forward::WINDOW && stash >= 1 << 30 {
-                        true => stash - plan::BESIDE,
-                        false => stash,
-                    },
+                    stash: stash - lent,
                     parked,
                     matrix_units,
                     window,
