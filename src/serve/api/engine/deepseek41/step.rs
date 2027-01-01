@@ -160,9 +160,10 @@ impl Worker {
                     span_rows,
                     "Flash-1017 transaction"
                 );
-                // One decoder round is substantially shorter than a layer slice.
-                // At higher occupancy one round suffices; never nest GPU calls.
-                self.owed = if live == 1 { 2 } else { 1 };
+                // Running agents write a few rounds after each layer slice: an
+                // agent alone gets one more, and so does a server without
+                // drafting, where a round writes one token per agent.
+                self.owed = 1 + usize::from(live == 1) + usize::from(self.draft.is_none());
                 self.read = 0;
                 return Ok(Step {
                     sizes,

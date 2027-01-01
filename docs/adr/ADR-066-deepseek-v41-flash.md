@@ -3737,6 +3737,15 @@ Implementation (2026-12-22):
   | new, 57,775 | on | 12.067, 11.944 | 10.66, 10.54 |
 
   The first text of a short follow-up stays at 0.155 s. With `--glp`, one round only, writing was 1.3 to 2.6% faster.
+- Writing while another prompt is read, without drafting (2027-01-01, M5 Ultra). Running agents wrote too little: 12.2 tokens per second against 15.5 in mlx-serve 26.12.6, while the 60,000-token prompt was read at 4,008 against 2,299. They now get one more round after each layer slice. With drafting nothing changes, it was ahead on both sides. Three rounds in turn, hf2q / mlx-serve, a new 60,000-token prompt, read and written by all running agents together:
+
+  | writing | read, drafting off | written | read, on | written |
+  |---|---:|---:|---:|---:|
+  | one agent | 3,644 / 2,295 | 16.6 / 15.6 | 3,280 / 2,238 | 40.5 / 26.7 |
+  | two | 3,753 / 2,283 | 22.7 / 21.8 | 3,598 / 2,171 | 37.1 / 32.9 |
+  | three | 3,532 / 2,285 | 32.1 / 26.2 | 3,424 / 2,162 | 45.6 / 36.3 |
+
+  New prompts of 5,000 and 40,000 tokens and a recorded omp request are ahead in every round too. The texts are identical with drafting on and off.
 - Not adopted (2026-12-25): expert products of a few rows in smaller tiles. They gave the same bits but were slower in every tested form from 17 to 2,048 rows, for example 2,509 us now against at least 3,440 at 33 rows (gate and up products together).
 
 Acceptance:
