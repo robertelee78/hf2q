@@ -10,6 +10,7 @@ use mlx_native::ops::feature_concat::dispatch_feature_concat_f32;
 use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
 use std::ops::Range;
 
+mod cohort;
 mod pipeline;
 mod seed;
 pub(super) use seed::{PackedTaps, Seed};

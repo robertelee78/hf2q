@@ -377,6 +377,7 @@ impl Worker {
                 writers,
                 blocks.iter().filter(|b| b.seed().is_some()).count(),
                 sizes.iter().sum::<usize>() - writers,
+                staged.iter().flatten().flatten().map(|(n, _)| n).sum(),
                 draft_time,
                 verify_time,
             );

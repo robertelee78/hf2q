@@ -60,6 +60,33 @@ impl Encode<'_, '_> {
         output: HeadOutput,
         dice: Option<crate::core::token_noise::Dice>,
     ) -> Result<DraftBlock> {
+        let (x, logits) = self.draft_logits(state, pre_mix, output)?;
+        self.draft_guesses(&x, logits, first, weights, output, dice)
+    }
+
+    /// The collapsed state of every row and its scores before the Markov head.
+    pub(super) fn draft_logits(
+        &mut self,
+        state: &MlxBuffer,
+        pre_mix: &MlxBuffer,
+        output: HeadOutput,
+    ) -> Result<(MlxBuffer, MlxBuffer)> {
+        let x = self.collapse(state, pre_mix)?;
+        let normalized = self.norm(&x, "output_norm.weight")?;
+        let logits = self.vocabulary(&normalized, output)?;
+        Ok((x, logits))
+    }
+
+    /// The guesses of one agent, each conditioned on the one before.
+    pub(super) fn draft_guesses(
+        &mut self,
+        x: &MlxBuffer,
+        logits: MlxBuffer,
+        first: u32,
+        weights: &super::super::dspark::DsparkWeights,
+        output: HeadOutput,
+        dice: Option<crate::core::token_noise::Dice>,
+    ) -> Result<DraftBlock> {
         let cfg = weights.config();
         let vocab = cfg.vocab_size;
         let hidden = cfg.hidden_size;
@@ -72,8 +99,6 @@ impl Encode<'_, '_> {
         let table = weights.tensor("markov_w1.weight")?.buffer;
         let head = weights.tensor("markov_w2.weight")?.buffer;
         let projection = weights.tensor("conf_proj.weight")?.buffer;
-        let x = self.collapse(state, pre_mix)?;
-        let normalized = self.norm(&x, "output_norm.weight")?;
         // Only predict() discards the logits. Diagnostics and teacher proposals
         // must retain every conditioned score, not just the greedy winner.
         let distributed = matches!(output, HeadOutput::ProposalScratch { .. })
@@ -82,7 +107,6 @@ impl Encode<'_, '_> {
             && mlx_native::tuned_m5(&self.device.name());
         let dice = dice.filter(|_| matches!(output, HeadOutput::ProposalScratch { .. }));
         let leads = matches!(output, HeadOutput::ProposalScratch { leads: true });
-        let logits = self.vocabulary(&normalized, output)?;
         if let Some(dice) = dice {
             // The target maximizes logit/T + noise. Scaling the noise instead
             // gives the same winner and leaves the Markov head unscaled.
@@ -115,12 +139,12 @@ impl Encode<'_, '_> {
             vec![self.rows, width],
             "DSpark confidence input",
         )?;
-        self.session.barrier_between(&[&x], &[&features]);
+        self.session.barrier_between(&[x], &[&features]);
         dispatch_feature_concat_f32(
             self.session.encoder_mut(),
             self.registry,
             self.device.metal_device(),
-            &x,
+            x,
             &features,
             self.rows.try_into()?,
             hidden.try_into()?,

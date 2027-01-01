@@ -804,13 +804,22 @@ impl<'a> EngramPrefetch<'a> {
     /// The first upload must own its bytes before the same staging can
     /// serve a second layer. Never start the next job on a failed upload.
     pub(in crate::inference::models::deepseek4) fn wait_then<T>(
-        mut self,
+        self,
         next: &[u64],
         consume: impl FnOnce(&[bf16]) -> anyhow::Result<T>,
     ) -> anyhow::Result<(T, Self)> {
+        let (value, reader) = self.hand_over(consume)?;
+        Ok((value, reader.prefetch(next)?))
+    }
+
+    /// Like `wait_then`, but the caller starts the next job.
+    pub(in crate::inference::models::deepseek4) fn hand_over<T>(
+        mut self,
+        consume: impl FnOnce(&[bf16]) -> anyhow::Result<T>,
+    ) -> anyhow::Result<(T, &'a mut EngramReader)> {
         let reader = self.reader.take().expect("owned prefetch reader");
         let value = consume(reader.finish(self.job.rows, self.job.ready, self.job.bands)?)?;
-        Ok((value, reader.prefetch(next)?))
+        Ok((value, reader))
     }
 
     /// Let the read go on without a borrow. The next step resumes it if it

@@ -402,8 +402,18 @@ impl Flash1017 {
         // Agents that write together keep their small buffers between tokens.
         let writing = count > 1
             && order.iter().flatten().all(|r| r.1.len() == 1 && matches!(r.3, Intent::All));
-        let mut scratch =
-            if writing { std::mem::take(&mut self.alone.1) } else { MlxBufferPool::packed() };
+        let checking = project
+            && count > 1
+            && !writing
+            && order.iter().flatten().all(|r| matches!(r.3, Intent::All));
+        let mut checks = if checking { std::mem::take(&mut self.checks) } else { Vec::new() };
+        let mut scratch = if writing {
+            std::mem::take(&mut self.alone.1)
+        } else if checking {
+            checks.pop().unwrap_or_else(MlxBufferPool::packed)
+        } else {
+            MlxBufferPool::packed()
+        };
         let mut residual = None;
         let mut primed = false;
         let mut seed = None;
@@ -622,7 +632,12 @@ impl Flash1017 {
             }
             None => None,
         };
-        let (ready, prefetch) = if primed {
+        let cols = extra.engram.columns_per_layer();
+        let table = |t: usize| -> Vec<u64> {
+            hashes.chunks_exact(cols).skip(t).step_by(2).flatten().copied().collect()
+        };
+        let mut second = Vec::new();
+        let (ready, mut prefetch) = if primed {
             // Recompute and compare every row in selection order, including
             // duplicates. Slot and position alone cannot authenticate a read.
             let rows = self
@@ -638,12 +653,15 @@ impl Flash1017 {
             )
         } else if let Some((_, late)) = &mut staged {
             // Layer-major order: the first table alone, then the second.
-            let cols = extra.engram.columns_per_layer();
-            let table = |t: usize| hashes.chunks_exact(cols).skip(t).step_by(2).flatten().copied();
-            late.extend(table(1));
-            (&[][..], Some(self.reader.prefetch_lead(&table(0).collect::<Vec<_>>())?))
+            *late = table(1);
+            (&[][..], Some(self.reader.prefetch_lead(&table(0))?))
         } else if lanes.iter().all(|l| l.tokens.len() == 1) {
             (&[][..], Some(self.reader.prefetch_decode(hashes)?))
+        } else if checking && independent_tails && extra.engram.layers().len() == 2 {
+            // Storage is slower than the first layer: the GPU waits for half
+            // of the rows only.
+            second = table(1);
+            (&[][..], Some(self.reader.prefetch_decode(&table(0))?))
         } else {
             (&[][..], Some(self.reader.prefetch_flash1017(hashes, total)?))
         };
@@ -781,8 +799,12 @@ impl Flash1017 {
                 && (lanes[0].step == Step::Encode || whole || full_replay)
                 && graph.first_layer_independent()
                 && super::super::submission::retained_reference_pipeline_enabled();
+            if !split && !second.is_empty() {
+                let read = prefetch.take().context("missing verification gather")?;
+                prefetch = Some(read.wait_then(hashes, |_| Ok(()))?.1);
+            }
             if split {
-                return split_tails.insert(tails::Tails::new(count)).encode(
+                return split_tails.insert(tails::Tails::new(std::mem::take(&mut checks))).encode(
                     &mut graph,
                     &mut lanes,
                     &phases,
@@ -792,7 +814,7 @@ impl Flash1017 {
                     &mut bindings,
                     width,
                     most,
-                    prefetch.context("missing verification gather")?,
+                    (prefetch.context("missing verification gather")?, &second, extra.engram.layers()[1] as usize),
                     &mut prefix,
                     &mut scratch,
                     self.glp.as_ref().map(steering::Hook::from_policy),
@@ -989,14 +1011,16 @@ impl Flash1017 {
                 // read is ordered after this upload by the remaining commit.
                 let rows = join_rows(read, true)?;
                 for lane in &lanes {
-                    bindings[lane.order].fill(&rows[lane.selected.clone()], width)?;
+                    for slot in 0..2 {
+                        bindings[lane.order].fill(slot, &rows[lane.selected.clone()], width)?;
+                    }
                 }
             }
             Ok(())
         })();
         let prime = retain && !ahead.is_empty();
         if let Some(tails) = split_tails {
-            tails.finish(session, prefix, encoded)?;
+            checks = tails.finish(session, prefix, encoded)?;
         } else if prime && encoded.is_ok() {
             // Both Engram uploads now own their bytes. Reuse the same hash
             // slab and reader under the GPU tail, without publishing history.
@@ -1058,6 +1082,9 @@ impl Flash1017 {
             self.spare = (!crate::core::hardware::memory_is_short()).then_some(spare);
         } else if writing {
             self.alone.1 = scratch;
+        } else if checking {
+            checks.push(scratch);
+            self.checks = checks;
         } else if let Some(next) = next {
             self.encode_scratch = Some(EncodeScratch {
                 next,

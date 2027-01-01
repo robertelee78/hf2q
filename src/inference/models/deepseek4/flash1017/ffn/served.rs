@@ -3,7 +3,8 @@
 use super::*;
 use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::{
     dispatch_deepseek41_served_decode_experts, dispatch_deepseek41_served_decode_split,
-    dispatch_deepseek41_served_decode_with_hc, dispatch_deepseek41_served_experts, SharedWeights,
+    dispatch_deepseek41_served_decode_with_hc, dispatch_deepseek41_served_experts,
+    dispatch_deepseek41_served_joint_experts, SharedWeights,
 };
 impl<'a> Encode<'a, '_> {
     /// Whether the fused MXFP4 kernels cover this layer. Other expert formats
@@ -159,6 +160,26 @@ impl<'a> Encode<'a, '_> {
                 ],
                 &[&activated, &sum, self.invalid],
             );
+            if let (SharedWeights::Packed(codes), true) = (weights, self.rows > WRITING_ROWS) {
+                let shape = vec![self.rows, 7, hidden];
+                let sums = alloc(self.device, DType::F32, shape, "decode expert sums")?;
+                self.session.barrier_between(&[], &[&sums]);
+                dispatch_deepseek41_served_joint_experts(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    input,
+                    &routes.safe_ids,
+                    &routes.weights,
+                    [gate, up, down],
+                    codes,
+                    &activated,
+                    &sums,
+                    &sum,
+                    self.invalid,
+                )?;
+                return Ok(sum);
+            }
             dispatch_deepseek41_served_decode_experts(
                 self.session.encoder_mut(),
                 self.registry,

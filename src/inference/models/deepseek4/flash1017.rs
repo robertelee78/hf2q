@@ -129,6 +129,7 @@ impl Default for PromptScratch<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum HeadOutput {
     Owned,
     /// `leads` keeps what a lone agent's length rule needs from the scores.
@@ -173,6 +174,10 @@ pub struct Flash1017 {
     /// it, so this is never more than one parked span on top of the others.
     pub(super) spare: Option<Spare>,
     alone: (Option<EmbeddingArena>, MlxBufferPool),
+    /// The buffers of rounds that check the guesses of several agents: of the
+    /// first layer, then of each group. Getting new ones every time keeps the
+    /// GPU waiting.
+    checks: Vec<MlxBufferPool>,
     identity: CacheIdentity,
     glp: Option<BoundPolicy>,
     max_rows: usize,
@@ -401,6 +406,7 @@ impl Flash1017 {
             encode_scratch: None,
             spare: None,
             alone: Default::default(),
+            checks: Vec::new(),
             identity,
             glp,
             max_rows,

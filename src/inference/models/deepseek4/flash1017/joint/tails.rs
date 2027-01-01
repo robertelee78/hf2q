@@ -107,15 +107,35 @@ impl Part {
     }
 }
 
+/// Give every group of lanes its rows of one table.
+fn fill(
+    bindings: &mut [gather::TailRows; MAX_SLOTS],
+    lanes: &[Lane<'_>],
+    ends: &[usize; MAX_SLOTS],
+    slot: usize,
+    selected: &[half::bf16],
+    width: usize,
+) -> Result<()> {
+    for (first, &end) in ends.iter().enumerate().filter(|(_, &end)| end != 0) {
+        // A lane's range counts both tables, which are equally large.
+        let range = lanes[first].selected.start / 2..lanes[end - 1].selected.end / 2;
+        bindings[first].fill(slot, &selected[range], width)?;
+    }
+    Ok(())
+}
+
 pub(super) struct Tails {
     groups: Vec<Tail>,
+    pools: Vec<MlxBufferPool>,
     submitted: Vec<mlx_native::CommandEncoder>,
 }
 
 impl Tails {
-    pub(super) fn new(count: usize) -> Self {
+    /// `pools` keeps the buffers of the rounds before, one for each group.
+    pub(super) fn new(pools: Vec<MlxBufferPool>) -> Self {
         Self {
-            groups: Vec::with_capacity(count),
+            groups: Vec::new(),
+            pools,
             submitted: Vec::new(),
         }
     }
@@ -134,7 +154,7 @@ impl Tails {
         bindings: &mut [gather::TailRows; MAX_SLOTS],
         width: usize,
         most: usize,
-        prefetch: EngramPrefetch<'_>,
+        (read, second, later): (EngramPrefetch<'_>, &[u64], usize),
         prefix: &mut Option<mlx_native::CommandEncoder>,
         scratch: &mut MlxBufferPool,
         glp: Option<steering::Hook<'_>>,
@@ -190,15 +210,14 @@ impl Tails {
             first = end;
         }
         *prefix = target.submit_layer_prefix()?;
-        // The host needs longer to encode a round than storage to read its
-        // rows. With them in place each part can start as soon as it's ready.
-        let selected = join_rows(prefetch, true)?;
+        // Nothing can go on before the rows of the first table. Storage reads
+        // the second while the GPU computes the layers before that one.
         for (first, &end) in ends.iter().enumerate().filter(|(_, &end)| end != 0) {
             let rows = lanes[first..end].iter().map(|lane| lane.tokens.len()).sum();
             bindings[first].reserve(target.device, rows, width)?;
-            let range = lanes[first].selected.start..lanes[end - 1].selected.end;
-            bindings[first].fill(&selected[range], width)?;
         }
+        let ((), reader) = read.hand_over(|rows| fill(bindings, lanes, &ends, 0, rows, width))?;
+        let (mut reader, mut read) = (Some(reader), None);
         let mut parts: Vec<Part> = inputs
             .into_iter()
             .enumerate()
@@ -206,12 +225,16 @@ impl Tails {
             .map(|(first, input)| {
                 self.groups.push(Tail {
                     invalid: target.device.alloc_buffer(4, DType::U32, vec![1])?,
-                    scratch: MlxBufferPool::new(),
+                    scratch: self.pools.pop().unwrap_or_default(),
                 });
                 Ok(Part { lanes: first..ends[first], input })
             })
             .collect::<Result<_>>()?;
         for layer in 1..=target.cfg.layer_plans.len() {
+            if layer == later {
+                let read: EngramPrefetch<'_> = read.take().context("missing second table")?;
+                fill(bindings, lanes, &ends, 1, read.wait()?, width)?;
+            }
             for (part, tail) in parts.iter_mut().zip(&mut self.groups) {
                 let mut graph = Encode {
                     session: &mut *target.session,
@@ -231,6 +254,9 @@ impl Tails {
             }
             if decode_cut(layer + 1) {
                 self.submitted.extend(target.submit_layer_prefix()?);
+                if let Some(reader) = reader.take() {
+                    read = Some(reader.prefetch_decode(second)?);
+                }
             }
         }
         Ok(())
@@ -241,7 +267,7 @@ impl Tails {
         session: GraphSession<'_>,
         prefix: Option<mlx_native::CommandEncoder>,
         encoded: Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Vec<MlxBufferPool>> {
         let mut status = if encoded.is_ok() {
             finish_layers(session, prefix, true)
         } else {
@@ -255,12 +281,14 @@ impl Tails {
         status = status.and(drain_prefix(self.submitted));
         status?;
         encoded?;
-        for tail in self.groups {
+        let mut pools = self.pools;
+        for tail in self.groups.into_iter().rev() {
             ensure!(
                 tail.invalid.as_slice::<u32>()?[0] == 0,
                 "invalid Flash-1214 verification tail"
             );
+            pools.push(tail.scratch);
         }
-        Ok(())
+        Ok(pools)
     }
 }

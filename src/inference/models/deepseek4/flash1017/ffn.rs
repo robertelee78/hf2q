@@ -23,6 +23,9 @@ use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::served_expert_input
 mod served;
 mod sweep;
 
+/// The most rows of one router product.
+const GATE_ROWS: usize = 16;
+
 pub(super) struct QueuedFfn {
     prefix: String,
     packed: MlxBuffer,
@@ -40,16 +43,19 @@ impl Encode<'_, '_> {
         } else {
             dispatch_deepseek41_served_gate
         };
-        dispatch(
-            self.session.encoder_mut(),
-            self.registry,
-            self.device,
-            x,
-            w.buffer,
-            &out,
-            self.shape,
-            self.rows,
-        )?;
+        for first in (0..self.rows).step_by(GATE_ROWS) {
+            let rows = GATE_ROWS.min(self.rows - first);
+            dispatch(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                &joint::span(x, first, rows)?,
+                w.buffer,
+                &joint::span(&out, first, rows)?,
+                self.shape,
+                rows,
+            )?;
+        }
         Ok(out)
     }
 
@@ -232,7 +238,8 @@ impl Encode<'_, '_> {
         // Gate.forward casts both operands to float. No FP8 input or BF16
         // output boundary belongs between the norm and sqrt-softplus.
         let name = format!("{prefix}.ffn_gate_inp.weight");
-        let logits = if moe.served && self.rows <= 16 {
+        let draft = matches!(self.shape, DeepSeek41Shape::Dspark);
+        let logits = if moe.served && (self.rows <= GATE_ROWS || draft) {
             self.short_gate(x, &name)?
         } else if moe.served {
             let w = self.weights.raw_matrix_ref(&name)?;
@@ -396,7 +403,7 @@ impl Encode<'_, '_> {
             return self.served_experts(&mut operand, &routes, &prefix, true, expansion, None);
         }
         let routed = if lossless_target
-            || (moe.served && matches!(self.shape, DeepSeek41Shape::Dspark) && self.rows <= 16)
+            || (moe.served && matches!(self.shape, DeepSeek41Shape::Dspark) && self.rows <= 20)
         {
             let tap = match hook {
                 Some(steering::Hook::Imatrix(tap)) => Some((layer, tap)),
