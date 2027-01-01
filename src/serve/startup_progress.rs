@@ -601,6 +601,11 @@ impl StartupInbox {
 
     fn record_at(&self, event: StartupEvent, observed_ms: Option<u64>) {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A family may look for images again; the first reason is the exact one.
+        let no_images = |event: &StartupEvent| matches!(event, StartupEvent::TextOnlyFallback { .. });
+        if no_images(&event) && state.milestones.iter().chain(&state.latest).any(|old| no_images(&old.event)) {
+            return;
+        }
         let previous = state.latest.as_ref();
         let new_item = !matches!(
             event,
