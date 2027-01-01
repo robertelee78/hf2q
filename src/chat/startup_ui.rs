@@ -16,8 +16,9 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use crate::input::transfer_estimate::{TransferEstimate, TransferState, MAX_ETA_SECONDS};
 use crate::serve::startup_progress::{
-    format_duration, human_bytes, render_verified_ready, startup_clock_ms,
+    format_duration, human_bytes, projector_line, render_verified_ready, startup_clock_ms,
     terminal_safe_text as clean, LoadStage, StartupEvent, StartupInbox, StartupSnapshot,
+    TextOnlyReason,
 };
 
 const COPPER_256: u8 = 166;
@@ -732,26 +733,17 @@ impl<'a, W: Write> StartupUi<'a, W> {
                     human_bytes(bytes)
                 ),
             ),
-            StartupEvent::ProjectorReady { elapsed_ms, picture_bytes } => {
-                history(
-                    bar,
-                    format!(
-                        "image projector loaded in {} • pictures use up to {}",
-                        format_duration(Duration::from_millis(elapsed_ms)),
-                        human_bytes(picture_bytes)
-                    ),
-                    HistoryKind::Success,
-                    self.use_color,
-                );
+            StartupEvent::ProjectorReady { elapsed_ms, picture_bytes, filename } => {
+                bar.println(projector_line(elapsed_ms, picture_bytes, &filename));
                 reset_spinner(bar, self.use_color, "Starting the server");
             }
             StartupEvent::TextOnlyFallback { reason } => {
-                history(
-                    bar,
-                    format!("serving text-only • {}", reason.label()),
-                    HistoryKind::Warning,
-                    self.use_color,
-                );
+                let line = format!("Images: off; {}", reason.label());
+                if reason == TextOnlyReason::NoProjector {
+                    bar.println(line);
+                } else {
+                    history(bar, line, HistoryKind::Warning, self.use_color);
+                }
                 reset_spinner(bar, self.use_color, "Starting the server");
             }
         }

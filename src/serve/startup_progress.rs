@@ -64,16 +64,23 @@ impl StartupOrigin {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum TextOnlyReason {
+    NoProjector,
     ProjectorUnavailable,
     ProjectorPairRejected,
     ProjectorLoadRejected,
 }
 
+pub(crate) fn projector_line(elapsed_ms: u64, picture_bytes: u64, filename: &str) -> String {
+    let note = format!("loaded in {}, pictures use up to {}", format_millis(elapsed_ms), human_bytes(picture_bytes));
+    super::images_line::on(std::path::Path::new(&clean(filename)), &note)
+}
+
 impl TextOnlyReason {
     pub(crate) const fn label(self) -> &'static str {
         match self {
+            Self::NoProjector => "no usable projector (mmproj) for this model",
             Self::ProjectorUnavailable => {
-                "no matching image projector (mmproj) was found"
+                "the image projector cannot be used here; `hf2q serve` says why"
             }
             Self::ProjectorPairRejected => {
                 "the image projector does not match the model"
@@ -231,6 +238,7 @@ pub(crate) enum StartupEvent {
         elapsed_ms: u64,
         /// Memory that finished pictures may take, used as they come.
         picture_bytes: u64,
+        filename: String,
     },
     TextOnlyFallback {
         reason: TextOnlyReason,
@@ -479,13 +487,14 @@ impl StartupEvent {
                 clean(filename),
                 human_bytes(*bytes)
             ),
-            Self::ProjectorReady { elapsed_ms, picture_bytes } => format!(
-                "load: multimodal projector ready in {}; pictures of conversations use up to {} of memory",
-                format_millis(*elapsed_ms),
-                human_bytes(*picture_bytes)
-            ),
+            Self::ProjectorReady { elapsed_ms, picture_bytes, filename } => {
+                projector_line(*elapsed_ms, *picture_bytes, filename)
+            }
             Self::TextOnlyFallback { reason } => {
-                format!("warning: serving text-only because {}", reason.label())
+                match reason {
+                    TextOnlyReason::NoProjector => format!("Images: off; {}", reason.label()),
+                    _ => format!("warning: Images: off; {}", reason.label()),
+                }
             }
         }
     }
@@ -592,6 +601,11 @@ impl StartupInbox {
 
     fn record_at(&self, event: StartupEvent, observed_ms: Option<u64>) {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A family may look for images again; the first reason is the exact one.
+        let no_images = |event: &StartupEvent| matches!(event, StartupEvent::TextOnlyFallback { .. });
+        if no_images(&event) && state.milestones.iter().chain(&state.latest).any(|old| no_images(&old.event)) {
+            return;
+        }
         let previous = state.latest.as_ref();
         let new_item = !matches!(
             event,

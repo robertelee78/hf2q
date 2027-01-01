@@ -32,7 +32,7 @@ fn reserve(physical: u64) -> u64 {
 const LEAST: usize = 8192;
 const ENOUGH: usize = 65_536;
 /// Start of the line that tells why there are no images.
-const IMAGES_OFF: &str = "Images and video: off; ";
+const IMAGES_OFF: &str = "Images: off; ";
 const WITHHELD: &str =
     "Qwen4 cannot share a server with other models yet; start it on its own with `hf2q serve --model <file>`";
 
@@ -516,7 +516,7 @@ fn fit_any(
         }
         let reason = refused.without_images();
         asked = Some(refused).filter(|_| images_asked_for);
-        notes.retain(|note| !note.starts_with("Images and video:"));
+        notes.retain(|note| !note.starts_with("Images:"));
         notes.insert(0, format!("{IMAGES_OFF}{reason}"));
         files = files.with_projector(None);
         if let Some(draft) = draft {

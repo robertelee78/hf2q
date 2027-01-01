@@ -66,7 +66,7 @@ impl<'a> Target<'a> {
             {
                 Ok(tower) => tower,
                 Err(error) if automatic_projector => {
-                    tracing::warn!("Images: off; {error:#}");
+                    crate::serve::images_line::off(&format!("{error:#}"));
                     geometry.projector = false;
                     geometry.projector_dropped = true;
                     None

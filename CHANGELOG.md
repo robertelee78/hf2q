@@ -19,6 +19,7 @@ Speeds are for an M5 Ultra unless it says otherwise. mlx-serve is version 26.12.
 - Settings that hf2q no longer uses are named in one short line.
 - Several agents with DeepSeek V4.1 Flash-1214 write faster with drafting. Four agents together, averaged over 20 questions, write 139 to 148 tokens per second at 5,000, 40,000 and 60,000 tokens each (mlx-serve 119 to 123). The text is the same as without drafting. hf2q also stops drafting for an agent only after several poor rounds, not after one.
 - With drafting off, agents that are writing get more of the time while another agent's prompt is read: one agent writes 16.6 tokens per second instead of 12.2 (mlx-serve 15.6). The prompt is read at 3,644 tokens per second instead of 3,990 (mlx-serve 2,295).
+- Qwen4: an agent that writes while another agent's long prompt is read is no longer held back. On an M5 Ultra it writes 75 tokens per second with drafting instead of 58 (mlx-serve 65), and the prompt is read at 7,421 tokens per second instead of 7,974 (mlx-serve 5,445).
 - Qwen4 on an M5 Max with 128 GB reads a long new prompt with drafting on as fast as with it off: 40,000 tokens at 5,544 tokens per second (mlx-serve 5,473).
 
 ## [0.1.41]

@@ -268,7 +268,7 @@ impl Deepseek41LoadedModel {
             tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "{lowered}");
         }
         if let Some(reason) = &prepared.images_off {
-            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Images: off; {reason}");
+            crate::serve::images_line::off(reason);
         }
         if prepared.routes.execution.value == Execution::Served
             && !matches!(device.name().as_str(), "Apple M5 Ultra" | "Apple M5 Max")
@@ -315,7 +315,7 @@ impl Deepseek41LoadedModel {
         let found = prepared.vision.as_ref().is_some_and(|projector| projector.found);
         let vision = match prepared.vision.map(vision_admission::Projector::load).transpose() {
             Err(error) if found => {
-                tracing::warn!("Images: off; {error:#}");
+                crate::serve::images_line::off(&format!("{error:#}"));
                 None
             }
             vision => vision?,
@@ -325,6 +325,8 @@ impl Deepseek41LoadedModel {
                 if execution == Execution::Served {
                     encoder.enable_served();
                 }
+                let line = crate::serve::images_line::on(&metadata.mmproj_path, "");
+                tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "{line}");
                 (Some(encoder), Some(metadata))
             }
             None => (None, None),

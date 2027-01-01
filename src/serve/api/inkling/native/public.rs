@@ -55,7 +55,7 @@ fn projector(path: Option<&Path>, automatic: bool, context: usize) -> Result<Opt
     match load() {
         Ok(file) => Ok(Some(file)),
         Err(error) if automatic => {
-            tracing::warn!("Images: off; {error:#}");
+            crate::serve::images_line::off(&format!("{error:#}"));
             Ok(None)
         }
         Err(error) => Err(error),
@@ -63,7 +63,7 @@ fn projector(path: Option<&Path>, automatic: bool, context: usize) -> Result<Opt
 }
 
 fn report_companions(projector: &str) {
-    tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Images: {projector}");
+    tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "{projector}");
 }
 
 struct TokenCount(usize);
@@ -371,8 +371,9 @@ pub(crate) fn serve_public(
     if !companion_warning && !geometry.projector_dropped {
         let name = projector_path
             .filter(|_| tower.is_some())
-            .map(|path| format!("on; {}", path.display()));
-        report_companions(name.as_deref().unwrap_or("off; no projector (mmproj) file next to the model"));
+            // A retained file is opened through its descriptor, which has no name.
+            .map(|path| crate::serve::images_line::on(args.mmproj.as_deref().unwrap_or(path), ""));
+        report_companions(name.as_deref().unwrap_or("Images: off; no projector (mmproj) file next to the model"));
     }
     let mut model = model(&file, path, tower.is_some());
     if let Some(alias) = launch_alias {
@@ -522,7 +523,7 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
         match crate::serve::managed_artifacts::resolve_local_path_projector(&args.model) {
             Ok(path) => args.mmproj = path,
             Err(error) => {
-                tracing::warn!("Images: off; {error:#}");
+                crate::serve::images_line::off(&format!("{error:#}"));
                 companion_warning = true;
             }
         }
@@ -651,9 +652,9 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
     drafter::attach(found_drafter, &geometry, &mut targets)?;
     if !companion_warning {
         report_companions(if tower.is_some() {
-            "available"
+            "Images: on"
         } else if projector_file.is_some() {
-            "present / not needed (no image requested)"
+            "Images: not needed, the request has none"
         } else {
             "unavailable"
         });

@@ -101,10 +101,15 @@ fn kernels(routes: &[RouteAudit]) -> String {
 
 /// For the start of `serve`: which kernels are off and why is in `hf2q info`.
 pub(super) fn brief(text: &str) -> String {
-    match text.split_once("some fast kernels are off (") {
-        Some((head, _)) => format!("{head}some fast kernels are off for this file; `hf2q info` says why"),
-        None => text.to_owned(),
+    if let Some((head, _)) = text.split_once("some fast kernels are off (") {
+        return format!("{head}some fast kernels are off for this file; `hf2q info` says why");
     }
+    // A target's identity and shapes help nobody here; a setting to change does.
+    if let Some((head, _)) = text.split_once("the target has neither ") {
+        let head = head.trim_end_matches("DFlash2 is off: ").trim_end_matches(" (");
+        return format!("{head}; `hf2q info` says why");
+    }
+    text.to_owned()
 }
 
 /// What a user gets, for the ready screen.

@@ -5,6 +5,7 @@ use crate::{
     inference::glp::GlpHookPoint,
     serve::{
         api::{qwen4, AppState, ServerConfig},
+        images_line,
         screen::{Live, Screen},
         speed_line,
         startup_progress::LoadObserver,
@@ -99,14 +100,14 @@ pub(in crate::serve) fn serve(
         );
         return Ok(());
     }
-    let images_off = notes.iter().find_map(|note| note.strip_prefix(IMAGES_OFF))
-        // The general answer already says how to give one.
-        .filter(|reason| !reason.starts_with("no projector")).map(str::to_owned);
-    if args.quiet {
-        if let Some(reason) = &images_off {
-            tracing::warn!("{IMAGES_OFF}{reason}");
-        }
-    } else {
+    let off = notes.iter().position(|note| note.starts_with(IMAGES_OFF));
+    let off = off.map(|at| notes.remove(at)[IMAGES_OFF.len()..].to_owned());
+    if let Some(reason) = &off {
+        images_line::off(reason);
+    }
+    // The general answer already says how to give a projector.
+    let images_off = off.filter(|reason| !images_line::absent(reason));
+    if !args.quiet {
         for line in describe(&files).lines() {
             tracing::info!("{line}");
         }

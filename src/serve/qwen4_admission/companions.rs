@@ -63,11 +63,11 @@ pub(crate) fn open(path: &Path, mmproj: Option<&Path>) -> Result<Found> {
             .and_then(|found| found.map(|path| Ok((path.clone(), open(&path)?))).transpose()),
     };
     let (projector, note) = match found {
-        Ok(Some((path, projector))) => (Some(projector), format!("on; {}", path.display())),
-        Ok(None) => (None, "off; no projector (mmproj) file next to the model".into()),
-        Err(error) => (None, format!("off; {error:#}")),
+        Ok(Some((path, projector))) => (Some(projector), crate::serve::images_line::on(&path, "takes video too")),
+        Ok(None) => (None, "Images: off; no projector (mmproj) file next to the model".into()),
+        Err(error) => (None, format!("Images: off; {error:#}")),
     };
-    let mut notes = vec![format!("Images and video: {note}")];
+    let mut notes = vec![note];
     // The block's own checks decide; a draft of other weights only guesses
     // badly, since the model itself picks every token.
     let mut files = files;
