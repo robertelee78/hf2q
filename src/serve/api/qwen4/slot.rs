@@ -698,9 +698,10 @@ impl Conversations {
                 slot.marks.clone_from(&source.marks);
                 // Still a different conversation, unless this continues it.
                 if source.marks.last().is_some_and(|end| end.rows() > rows + SMALL) {
-                    let budget = self.budget(dest, rows)?;
-                    make_room(&mut self.stash, budget.saturating_sub(source.bytes()));
-                    self.stash.push(source);
+                    if let Some(rest) = self.budget(dest, rows)?.checked_sub(source.bytes()) {
+                        make_room(&mut self.stash, rest);
+                        self.stash.push(source);
+                    }
                 }
             }
         }

@@ -8,6 +8,7 @@ mod experts;
 mod gpu;
 mod load;
 mod steer;
+mod trail;
 
 use super::{
     cache::{Cache, Component, Mark, Payload, Stream, Token},
@@ -441,7 +442,7 @@ impl Graph<'_> {
             if let Some(glp) = &self.glp {
                 self.scratch.steering(device, rows, glp.rank)?;
             }
-            self.scratch.write("broken", 0, &vec![0u32; 2 * rows])?;
+            self.scratch.write("broken", 0, &vec![0u32; 3 * rows])?;
             self.embeddings(lanes, rows)?;
             for (lane, &span) in lanes.iter().zip(&spans) {
                 for layer in (0..QSA).map(|i| 4 * i + 3) {
@@ -577,43 +578,8 @@ impl Graph<'_> {
         let target = run.pass.sent();
         let trailing: usize = trail.iter().map(|t| t.rows).sum();
         if let (Some(w), 1..) = (&self.draft, trailing) {
-            // Its keys and values are saved without a check like "q4_broken",
-            // so nothing in it may be too large: its rows stay F32.
-            // The projection takes four rows for each token. They are normalized
-            // first, so F16 holds them.
-            let fuse = w.get("nextn.eh_proj.weight")?;
-            let half = run.pass.halves(fuse, 4 * trailing);
-            run.pass.f16 = false;
-            let cut = [run.pass.cut(&[fuse], 4 * trailing) != 0, half];
-            for (span, t) in spans.iter().zip(&trail) {
-                let mut row = t.start;
-                if span.prefix != 0 {
-                    let first = (&s.b["first"], span.lane);
-                    run.fuse(w, (&s.b["embeds"], span.start), first, row, 1, cut)?;
-                    row += 1;
-                }
-                if span.rows > 1 {
-                    let from = (&s.b[hidden], span.start);
-                    run.fuse(w, (&s.b["embeds"], span.start + 1), from, row, span.rows - 1, cut)?;
-                }
-            }
-            let mut x = Streams::new(x.other());
-            run.pass.barrier();
-            if half {
-                run.pass.lin_half(fuse, &s.b["fused"], &s.b[x.at], 4 * trailing)?;
-            } else {
-                run.pass.lin(fuse, &s.b["fused"], &s.b[x.at], 4 * trailing)?;
-            }
-            let mut run = Run {
-                pass: &mut *run.pass,
-                spans: &trail,
-                rows: trailing,
-                phase: rows,
-                ..run
-            };
-            run.read(w, ATTN, &mut x, run.pass.cut(&w.all(QSA_IN)?, trailing))?;
-            run.heads(w, LAYERS, false)?;
-            run.pass.send()?;
+            let mut run = Run { pass: &mut *run.pass, spans: &trail, rows: trailing, phase: rows, flags: 2 * rows, ..run };
+            run.trail(w, &spans, hidden)?;
         }
         if let [lane] = &*lanes {
             table.prefetch(lane.tokens, lane.ahead);
@@ -674,6 +640,15 @@ impl Graph<'_> {
         }
         drop(logits);
         pass.wait(usize::MAX)?;
+        let flags = self.scratch.b["broken"].as_logical_slice::<u32>()?;
+        if let (Some(w), true) = (&self.draft, flags[2 * rows..][..trailing].contains(&1)) {
+            // A number of the draft block was too large for F16.
+            pass.f16 = false;
+            let s = &self.scratch;
+            let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &trail, rows: trailing, phase: rows, flags: 2 * rows, glp: None, seen: None };
+            run.trail(w, &spans, hidden)?;
+            pass.wait(usize::MAX)?;
+        }
         drop(pass);
 
         // What the cache takes from the scratch, before drafting reuses it.
@@ -884,9 +859,7 @@ impl Graph<'_> {
             }
             let mut x = Streams::new("x0");
             if let (Some(w), 1..) = (&self.draft, rows) {
-                run.fuse(w, (&s.b["embeds"], 0), (&s.b["carry"], 0), 0, rows, [false; 2])?;
-                run.pass.barrier();
-                run.pass.lin(w.get("nextn.eh_proj.weight")?, &s.b["fused"], &s.b["x0"], 4 * rows)?;
+                x = run.lead(w)?;
                 run.layer(w, LAYERS, &mut x)?;
                 run.read(w, DRAFT, &mut x, 0)?;
                 let mut at = 0;

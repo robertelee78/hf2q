@@ -118,8 +118,8 @@ const PLANES: &[(&str, DType, usize)] = &[
     ("ngram", F32, 2048),
     // Its last rows are saved when the window is done.
     ("normalized", F32, 8192),
-    // For the rows of the model and for those of the output head.
-    ("broken", U32, 2),
+    // For the rows of the model, of the output head and of the draft block.
+    ("broken", U32, 3),
 ];
 
 /// Name, the plane it shares, how many numbers per row lie before it, and width.
@@ -132,7 +132,9 @@ const SHARED: &[(&str, &str, usize, usize)] = &[
     ("lift", "conv", 8 * 512, 8 * 512),
     ("pair", "wide", 0, 10240),
     ("opened", "routed", 0, 8192),
-    ("fused", "routed", 0, 4 * 4096),
+    ("next", "routed", 0, 2048),
+    ("fused", "routed", 2048, 8192),
+    ("trail", "wide", 0, 8192),
 ];
 
 impl Scratch {
@@ -356,10 +358,11 @@ impl Streams {
     }
 
     pub fn other(self) -> &'static str {
-        if self.at == "x0" {
-            "x1"
-        } else {
-            "x0"
+        match self.at {
+            "x0" => "x1",
+            // The target's last streams stay where they are.
+            "trail" => "conv",
+            _ => "x0",
         }
     }
 }
@@ -1233,31 +1236,6 @@ impl Run<'_, '_, '_> {
         }
         self.pass.barrier();
         Ok(())
-    }
-
-    /// Draft input rows: `next` embeddings with the target's last streams.
-    pub fn fuse(
-        &mut self,
-        w: &Block,
-        next: (&B, usize),
-        hidden: (&B, usize),
-        row: usize,
-        rows: usize,
-        [cut, half]: [bool; 2],
-    ) -> Result<()> {
-        self.pass.run(
-            if half { "q4_fuse_half" } else { "q4_fuse" },
-            [rows, usize::from(cut), 0, 0],
-            &[
-                (1, next.0, next.1 * 2048),
-                (2, hidden.0, hidden.1 * 8192),
-                (3, &w.get("nextn.enorm.weight")?.data, 0),
-                (4, &w.get("nextn.hnorm.weight")?.data, 0),
-                // `Pass::run` counts in numbers of the buffer's type, F32.
-                (5, &self.s.b["fused"], row * 4 * 4096 / if half { 2 } else { 1 }),
-            ],
-            Size::Groups(rows, 1, 256),
-        )
     }
 }
 
