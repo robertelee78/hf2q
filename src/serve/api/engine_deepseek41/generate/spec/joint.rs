@@ -27,6 +27,8 @@ pub(in crate::serve::api) struct JointSpec {
     odds: [f32; 5],
     /// What drafting beside other agents was worth lately, in tokens a round.
     worth: f32,
+    /// Poor rounds since drafting last was worth more than `HOPE`.
+    poor: u8,
     /// Rounds left without the drafter, and how many the last pause had.
     rest: u8,
     pause: u8,
@@ -39,6 +41,7 @@ impl Default for JointSpec {
             rounds: Rounds::default(),
             odds: [0.; 5],
             worth: HOPE,
+            poor: 0,
             rest: 0,
             pause: 0,
         }
@@ -50,10 +53,11 @@ impl Default for JointSpec {
 const PAUSE: std::ops::RangeInclusive<u8> = 8..=32;
 
 /// What a request is believed to gain before it was tried, in tokens a round.
-/// One round says little: a look takes the few rounds that use this up, so no
-/// round counts for more than `POOR` against it.
 const HOPE: f32 = 0.1;
-const POOR: f32 = -0.5;
+
+/// One round says little: a pause needs this many that were worth less than
+/// nothing since drafting last was worth more than hoped.
+const POOR: u8 = 3;
 
 impl JointSpec {
     /// Wall time of the shared steps this request decoded in. For the log
@@ -111,13 +115,16 @@ impl JointSpec {
     /// This request's part of a round that several agents share.
     pub(in crate::serve::api) fn share(&mut self, block: &mut Block, (depth, worth): (usize, f32)) {
         block.depth = depth;
-        self.worth = 0.85 * self.worth + 0.15 * worth.max(POOR);
-        if self.worth < 0. {
+        self.worth = 0.85 * self.worth + 0.15 * worth;
+        self.poor = self.poor.saturating_add((worth < 0.) as u8);
+        if self.worth < 0. && self.poor >= POOR {
             self.pause = (2 * self.pause).clamp(*PAUSE.start(), *PAUSE.end());
             self.rest = self.pause;
             self.worth = HOPE;
+            self.poor = 0;
         } else if self.worth > HOPE {
             self.pause = 0;
+            self.poor = 0;
         }
     }
 
