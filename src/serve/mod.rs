@@ -4991,7 +4991,7 @@ pub fn cmd_serve(
         drop(report);
         drop(cache_guard);
         for warning in &resolved.warnings {
-            tracing::warn!("{warning}");
+            say_start_warning(warning);
             if let Some(reason) = text_only_reason(warning) {
                 emit_startup_event(
                     chat_startup_progress.as_mut(),
@@ -5127,7 +5127,7 @@ pub fn cmd_serve(
         {
             let companion_warning = automatic_projector_fallback.is_some();
             if let Some((error, _)) = automatic_projector_fallback.take() {
-                tracing::warn!("Images: off; {error:#}");
+                say_start_warning(&format!("Images: off; {error:#}"));
             }
             return inkling_public::serve(
                 &args,
@@ -5163,7 +5163,7 @@ pub fn cmd_serve(
             startup_progress::TextOnlyReason::ProjectorPairRejected => {
                 tracing::warn!(%error, "automatic mmproj pair lock rejected; continuing text-only");
             }
-            _ => tracing::warn!("Images: off; {error:#}"),
+            _ => say_start_warning(&format!("Images: off; {error:#}")),
         }
         emit_startup_event(
             chat_startup_progress.as_mut(),
@@ -6590,6 +6590,16 @@ fn named_projector(
         anyhow::ensure!(path.is_file(), "mmproj not found: {}", path.display());
     }
     Ok(named.map(api::engine_deepseek41::ProjectorPath::Named))
+}
+
+/// A missing projector is a fact, every other reason a warning.
+fn say_start_warning(warning: &str) {
+    let line = warning.strip_suffix("; serving text-only").unwrap_or(warning);
+    if line.starts_with("Images: off; no projector") {
+        tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "{line}");
+    } else {
+        tracing::warn!("{line}");
+    }
 }
 
 fn text_only_reason(warning: &str) -> Option<startup_progress::TextOnlyReason> {

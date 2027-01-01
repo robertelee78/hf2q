@@ -732,17 +732,8 @@ impl<'a, W: Write> StartupUi<'a, W> {
                     human_bytes(bytes)
                 ),
             ),
-            StartupEvent::ProjectorReady { elapsed_ms, picture_bytes } => {
-                history(
-                    bar,
-                    format!(
-                        "image projector loaded in {} • pictures use up to {}",
-                        format_duration(Duration::from_millis(elapsed_ms)),
-                        human_bytes(picture_bytes)
-                    ),
-                    HistoryKind::Success,
-                    self.use_color,
-                );
+            StartupEvent::ProjectorReady { picture_bytes, .. } => {
+                bar.println(format!("Images: on; pictures use up to {}", human_bytes(picture_bytes)));
                 reset_spinner(bar, self.use_color, "Starting the server");
             }
             StartupEvent::TextOnlyFallback { reason } => {

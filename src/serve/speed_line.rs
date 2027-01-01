@@ -101,8 +101,12 @@ fn kernels(routes: &[RouteAudit]) -> String {
 
 /// For the start of `serve`: which kernels are off and why is in `hf2q info`.
 pub(super) fn brief(text: &str) -> String {
-    match text.split_once("some fast kernels are off (") {
-        Some((head, _)) => format!("{head}some fast kernels are off for this file; `hf2q info` says why"),
+    if let Some((head, _)) = text.split_once("some fast kernels are off (") {
+        return format!("{head}some fast kernels are off for this file; `hf2q info` says why");
+    }
+    let cause = text.find(" (DFlash2 is off: ").or_else(|| text.find(" (the target has neither "));
+    match cause {
+        Some(end) => format!("{}; `hf2q info` says why", &text[..end]),
         None => text.to_owned(),
     }
 }

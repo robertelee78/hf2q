@@ -29,7 +29,7 @@ const TOGETHER: usize = 3;
 pub const GROUP: usize = 4;
 
 /// Running answers get this share of the time while others read.
-const SHARE: f64 = 0.22;
+const SHARE: f64 = 0.28;
 
 /// The last few times of one kind of window. The middle one is typical, so a
 /// single slow window changes nothing once three are known.

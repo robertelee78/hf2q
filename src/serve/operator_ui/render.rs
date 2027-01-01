@@ -123,14 +123,8 @@ pub(super) fn render_request(request: &RequestView, width: usize) -> String {
         Phase::Decode => {
             let thinking = match (request.thinking_tokens, request.thinking_budget) {
                 (Some(tokens), Some(budget)) if request.thinking_forced_closed => {
-                    format!(
-                        "  ·  think capped {tokens}/{budget}  ·  output {}",
-                        if request.answer_event_delivered {
-                            "started"
-                        } else {
-                            "pending"
-                        }
-                    )
+                    let wait = if request.answer_event_delivered { "" } else { ", output pending" };
+                    format!("  ·  think {tokens}/{budget} capped{wait}")
                 }
                 (Some(tokens), Some(budget)) => format!("  ·  think {tokens}/{budget}"),
                 _ => String::new(),
