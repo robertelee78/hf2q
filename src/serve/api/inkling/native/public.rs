@@ -371,7 +371,8 @@ pub(crate) fn serve_public(
     if !companion_warning && !geometry.projector_dropped {
         let name = projector_path
             .filter(|_| tower.is_some())
-            .map(|path| crate::serve::images_line::on(path, ""));
+            // A retained file is opened through its descriptor, which has no name.
+            .map(|path| crate::serve::images_line::on(args.mmproj.as_deref().unwrap_or(path), ""));
         report_companions(name.as_deref().unwrap_or("Images: off; no projector (mmproj) file next to the model"));
     }
     let mut model = model(&file, path, tower.is_some());

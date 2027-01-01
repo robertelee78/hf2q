@@ -2,12 +2,20 @@
 
 use std::path::Path;
 
+use super::startup_progress::{self, StartupEvent, TextOnlyReason};
+
 /// Why a model starts without images. A file that never had a projector or
 /// image weights is as its publisher made it; anything else went wrong or can
 /// be changed by the user, so it is a warning.
 pub(crate) fn off(reason: &str) {
+    off_as(if absent(reason) { TextOnlyReason::NoProjector } else { TextOnlyReason::ProjectorUnavailable }, reason);
+}
+
+/// `hf2q chat` keeps the server's log in a file, so it is told too.
+pub(crate) fn off_as(kind: TextOnlyReason, reason: &str) {
+    startup_progress::forward(StartupEvent::TextOnlyFallback { reason: kind });
     let reason = reason.strip_suffix("; serving text-only").unwrap_or(reason);
-    if absent(reason) {
+    if kind == TextOnlyReason::NoProjector {
         tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Images: off; {reason}");
     } else {
         tracing::warn!("Images: off; {reason}");

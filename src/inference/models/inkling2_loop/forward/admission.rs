@@ -504,7 +504,11 @@ pub(super) fn reserve_public(
                 Ok(fitted) => (fitted, projector.is_some()),
                 // Retain an automatic projector whenever a usable shape fits.
                 // Drop it only before refusing the floor, never after placement.
-                Err(_) if automatic_projector && projector.is_some() => (fit(None)?, false),
+                Err(error) if automatic_projector && projector.is_some() => {
+                    let fitted = fit(None)?;
+                    crate::serve::images_line::off(&format!("no room for the projector: {error:#}"));
+                    (fitted, false)
+                }
                 Err(error) => return Err(error),
             };
             // The drafter takes memory by the same rule: it may shorten the

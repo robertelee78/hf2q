@@ -4915,6 +4915,7 @@ pub fn cmd_serve(
 
     let mut automatic_mmproj = false;
     let mut automatic_projector_fallback = None;
+    let mut projector_rejected = false;
     let mut startup_managed_identity = None;
     let mut startup_history_identity = None;
     let mut startup_model_authority = None;
@@ -4983,7 +4984,7 @@ pub fn cmd_serve(
             let (repository, revision) = (&resolved.repository, &resolved.revision);
             let projector = resolve(&resolved.gguf_path, &header, repository, revision, &mut report);
             // One line says why there are no images, and it is this one.
-            resolved.warnings.retain(|warning| text_only_reason(warning).is_none());
+            resolved.warnings.retain(|warning| !warning.contains("serving text-only"));
             match projector {
                 Ok(path) => resolved.mmproj_path = Some(path),
                 Err(error) => resolved.warnings.push(format!("Images: off; {error:#}; serving text-only")),
@@ -4992,17 +4993,10 @@ pub fn cmd_serve(
         drop(report);
         drop(cache_guard);
         for warning in &resolved.warnings {
-            if text_only_reason(warning).is_some() {
+            if warning.contains("serving text-only") {
                 images_line::off(warning.strip_prefix("Images: off; ").unwrap_or(warning));
             } else {
                 tracing::warn!("{warning}");
-            }
-            if let Some(reason) = text_only_reason(warning) {
-                emit_startup_event(
-                    chat_startup_progress.as_mut(),
-                    screen.startup.as_mut(),
-                    startup_progress::StartupEvent::TextOnlyFallback { reason },
-                );
             }
         }
         tracing::info!(
@@ -5069,12 +5063,7 @@ pub fn cmd_serve(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let reason = if images_line::absent(&format!("{error:#}")) {
-                        startup_progress::TextOnlyReason::NoProjector
-                    } else {
-                        startup_progress::TextOnlyReason::ProjectorUnavailable
-                    };
-                    automatic_projector_fallback = Some((error, reason));
+                    automatic_projector_fallback = Some(error);
                 }
             }
         }
@@ -5109,10 +5098,11 @@ pub fn cmd_serve(
             match acquire_pair_guard() {
                 Ok(guard) => Some(guard),
                 Err(error) if automatic_mmproj => {
-                    automatic_projector_fallback = Some((
-                        error,
+                    images_line::off_as(
                         startup_progress::TextOnlyReason::ProjectorPairRejected,
-                    ));
+                        &format!("the projector does not match the model: {error:#}"),
+                    );
+                    projector_rejected = true;
                     args.mmproj = None;
                     None
                 }
@@ -5132,8 +5122,8 @@ pub fn cmd_serve(
         if file.metadata_string("general.architecture")
             == Some(crate::arch::entries::inkling2_loop::ENTRY.arch)
         {
-            let companion_warning = automatic_projector_fallback.is_some();
-            if let Some((error, _)) = automatic_projector_fallback.take() {
+            let companion_warning = projector_rejected || automatic_projector_fallback.is_some();
+            if let Some(error) = automatic_projector_fallback.take() {
                 images_line::off(&format!("{error:#}"));
             }
             return inkling_public::serve(
@@ -5165,18 +5155,8 @@ pub fn cmd_serve(
         }
     }
 
-    if let Some((error, reason)) = automatic_projector_fallback {
-        match &reason {
-            startup_progress::TextOnlyReason::ProjectorPairRejected => {
-                images_line::off(&format!("the projector does not match the model: {error:#}"));
-            }
-            _ => images_line::off(&format!("{error:#}")),
-        }
-        emit_startup_event(
-            chat_startup_progress.as_mut(),
-            screen.startup.as_mut(),
-            startup_progress::StartupEvent::TextOnlyFallback { reason },
-        );
+    if let Some(error) = automatic_projector_fallback {
+        images_line::off(&format!("{error:#}"));
     }
 
     // --- ADR-017 Phase C.1 — optional persistent block-prefix KV cache ---
@@ -6114,13 +6094,9 @@ pub fn cmd_serve(
     let (mmproj, startup_vision_projector) = match load_startup_mmproj() {
         Ok(loaded) => loaded,
         Err(error) if automatic_mmproj => {
-            images_line::off(&format!("the projector could not be loaded: {error:#}"));
-            emit_startup_event(
-                chat_startup_progress.as_mut(),
-                screen.startup.as_mut(),
-                startup_progress::StartupEvent::TextOnlyFallback {
-                    reason: startup_progress::TextOnlyReason::ProjectorLoadRejected,
-                },
+            images_line::off_as(
+                startup_progress::TextOnlyReason::ProjectorLoadRejected,
+                &format!("the projector could not be loaded: {error:#}"),
             );
             (None, None)
         }
@@ -6600,18 +6576,6 @@ fn named_projector(
         anyhow::ensure!(path.is_file(), "mmproj not found: {}", path.display());
     }
     Ok(named.map(api::engine_deepseek41::ProjectorPath::Named))
-}
-
-fn text_only_reason(warning: &str) -> Option<startup_progress::TextOnlyReason> {
-    warning.contains("serving text-only").then(|| {
-        if warning.contains("pair preflight") || warning.contains("pair lock") {
-            startup_progress::TextOnlyReason::ProjectorPairRejected
-        } else if images_line::absent(warning) {
-            startup_progress::TextOnlyReason::NoProjector
-        } else {
-            startup_progress::TextOnlyReason::ProjectorUnavailable
-        }
-    })
 }
 
 #[cfg(unix)]

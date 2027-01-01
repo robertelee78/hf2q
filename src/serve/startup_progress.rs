@@ -78,9 +78,9 @@ pub(crate) fn projector_line(elapsed_ms: u64, picture_bytes: u64, filename: &str
 impl TextOnlyReason {
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::NoProjector => "no projector (mmproj) for this model",
+            Self::NoProjector => "no usable projector (mmproj) for this model",
             Self::ProjectorUnavailable => {
-                "no matching image projector (mmproj) was found"
+                "the image projector cannot be used here; `hf2q serve` says why"
             }
             Self::ProjectorPairRejected => {
                 "the image projector does not match the model"
