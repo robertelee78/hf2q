@@ -385,23 +385,25 @@ impl Conversations {
         Ok(self.parked.min(self.own + free).max(self.own))
     }
 
-    /// Before slot `grows` gets memory for `rows` rows: the unpacked matrices
-    /// only save time, so they go first, and no conversation is forgotten for
-    /// them. They must also fit beside what goes away only afterwards: the old
-    /// memory of every slot that grows, and `source` bytes of a copy.
-    fn close_matrices(&mut self, graph: &mut Graph<'_>, grows: usize, rows: usize, source: usize) -> Result<()> {
-        if self.borrowed == 0 {
-            return Ok(());
-        }
-        let mut beside = source;
+    /// Whether the unpacked matrices still fit when slot `grows` gets room for
+    /// `rows` rows and copies take `held` bytes. What goes away only afterwards
+    /// counts too: the old memory of every slot that grows.
+    fn fits(&self, grows: usize, rows: usize, held: usize) -> Result<bool> {
+        let mut used = self.borrowed + held.saturating_sub(self.own);
         for (i, slot) in self.slots.iter().enumerate() {
             let old = slot.cache.as_ref().map_or(0, Cache::capacity);
             if i == grows || slot.room > old {
-                beside += self.plan.bytes(old.max(room(0, self.context)), true)?.total()?;
+                used += self.plan.bytes(old.max(room(0, self.context)), true)?.total()?;
             }
         }
-        let stash = self.held().saturating_sub(self.own);
-        if self.borrowed + beside + stash > self.free(grows, rows)? {
+        Ok(used <= self.free(grows, rows)?)
+    }
+
+    /// Before slot `grows` gets memory for `rows` rows, or a copy of `more`
+    /// bytes is made or used: the unpacked matrices only save time, so they go
+    /// first, and no conversation is forgotten for them.
+    fn close_matrices(&mut self, graph: &mut Graph<'_>, grows: usize, rows: usize, more: usize) -> Result<()> {
+        if self.borrowed > 0 && !self.fits(grows, rows, self.held().max(self.own) + more)? {
             tracing::info!("the conversations need the memory of the unpacked matrices; long prompts are read a little slower now");
             graph.close_matrices();
             self.borrowed = 0;
@@ -465,7 +467,7 @@ impl Conversations {
             let cache = slot.cache.as_ref().context("Qwen4 slot not active")?;
             held += cache.stash_bytes(&slot.marks)?.saturating_sub(slot.copied());
 // A copy made early is not worth the unpacked matrices.
-            let lent = self.borrowed > 0 && self.borrowed + held.saturating_sub(self.own) > self.free(i, 0)?;
+            let lent = self.borrowed > 0 && !self.fits(i, 0, held)?;
             if lent || held > self.budget(i, 0)? {
                 return Ok(false);
             }
