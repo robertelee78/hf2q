@@ -6,7 +6,8 @@ release_speed_check.py HF2Q MODEL --mlx-serve PROGRAM [--mlx-model DIR] [--draft
 Every row gives both programs the same new prompts and lets both write the same number of tokens. Reading is the time
 until the first text of a new prompt. Writing is measured apart, with the same prompts sent again. One program at a
 time, in turns; the Mac on mains power with nothing else on it. hf2q starts as a user starts it, with no settings.
-"faster": the slowest round of hf2q is ahead of the fastest round of mlx-serve. Everything else ends with exit 1.
+"faster": the slowest round of hf2q is ahead of the fastest round of mlx-serve, and both wrote the same number of
+tokens. Everything else ends with exit 1. Read some of the answers (--answers): this does not judge what they say.
 """
 import argparse, hashlib, json, os, signal, socket, statistics, subprocess, sys, tempfile, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -57,7 +58,7 @@ def ask(who, prompt, tokens, seen=None):
     else:
         body['chat_template_kwargs'] = {'enable_thinking': False}
     request = urllib.request.Request(base + '/v1/chat/completions', json.dumps(body).encode(), {'Content-Type': 'application/json'})
-    at, text, usage, start = [] if seen is None else seen, '', {}, time.monotonic()
+    at, text, usage, start = [] if seen is None else seen, '', {}, time.monotonic()  # at: when, and how much text
     with urllib.request.urlopen(request, timeout=3600) as reply:
         for line in reply:
             if line.startswith(b'data: {'):
@@ -67,7 +68,7 @@ def ask(who, prompt, tokens, seen=None):
                     delta = choice['delta']
                     piece = (delta.get('reasoning_content') or delta.get('reasoning') or '') + (delta.get('content') or '')
                     if piece:
-                        at.append(time.monotonic())
+                        at.append((time.monotonic(), len(piece)))
                         text += piece
     if not at:
         sys.exit('no text came back')
@@ -81,8 +82,8 @@ def together(who, prompts, tokens):
 
 
 def written(answers, start, end):
-    """Tokens that came between two moments."""
-    return sum(a['tokens'] * sum(start < t <= end for t in a['at']) / len(a['at']) for a in answers)
+    """Tokens that came between two moments, by their share of the text: one event can bring several tokens."""
+    return sum(a['tokens'] * sum(n for t, n in a['at'] if start < t <= end) / len(a['text']) for a in answers)
 
 
 def prompt(name, place, size, task):
@@ -91,25 +92,27 @@ def prompt(name, place, size, task):
 
 
 def measure(who, note):
-    rows = {}
+    rows, work = {}, {}
     ask(who, 'Say hello.', 20)
     for agents in numbers(args.agents):
         for size in numbers(args.sizes):
-            tokens = seconds = made = spent = 0
+            tokens = seconds = made = spent = total = 0
             for turn in range(0, args.questions, agents):
                 prompts = [prompt(f'Question {agents} {size} {i}', i + 1, size, TASKS[i % len(TASKS)]) for i in range(turn, turn + agents)]
                 time.sleep(1)
                 a = together(who, prompts, 2)
                 tokens += sum(x['read'] for x in a)
-                seconds += max(x['at'][0] for x in a) - min(x['start'] for x in a)
+                seconds += max(x['at'][0][0] for x in a) - min(x['start'] for x in a)
                 time.sleep(0.5)
                 a = together(who, prompts, WRITE)
-                start, end = max(x['at'][0] for x in a), min(x['at'][-1] for x in a)
+                start, end = max(x['at'][0][0] for x in a), min(x['at'][-1][0] for x in a)
                 made += written(a, start, end)
                 spent += end - start
+                total += sum(x['tokens'] for x in a)
                 note(f'{agents}-{size}-{turn}', a)
             what = f"{agents} agent{'s' * (agents > 1)}, {size // 1000}K"
             rows[f'{what}: reading'], rows[f'{what}: writing'] = tokens / seconds, made / spent
+            work[f'{what}: writing'] = total
     for writers in numbers(args.writers):
         tokens = seconds = made = 0
         for turn in range(2):
@@ -118,18 +121,19 @@ def measure(who, note):
             seen = [[] for _ in prompts]
             with ThreadPoolExecutor(writers) as pool:
                 jobs = [pool.submit(ask, who, p, 1000 if args.thinking else 3000, s) for p, s in zip(prompts, seen)]
-                while any(len(s) < 30 for s in seen):
+                while any(len(s) < 30 and not j.done() for s, j in zip(seen, jobs)):
                     time.sleep(0.02)
                 new = ask(who, prompt(f'Reader {writers} {turn}', turn + 5, 40000, TASKS[0]), 2)
                 a = [j.result() for j in jobs]
-            if any(x['at'][-1] < new['at'][0] for x in a):
-                print('    a writer ended before the prompt was read', flush=True)
-            tokens, seconds = tokens + new['read'], seconds + new['at'][0] - new['start']
-            made += written(a, new['start'], new['at'][0])
+            read = new['at'][0][0]
+            if any(x['at'][-1][0] < read for x in a):
+                sys.exit('a writer ended before the prompt was read: this row means nothing')
+            tokens, seconds = tokens + new['read'], seconds + read - new['start']
+            made += written(a, new['start'], read)
             note(f'writers-{writers}-{turn}', a)
         what = f"40K read while {writers} write{'s' * (writers == 1)}"
         rows[f'{what}: reading'], rows[f'{what}: writing'] = tokens / seconds, made / seconds
-    return rows
+    return rows, work
 
 
 def serve(name, drafting, turn):
@@ -167,9 +171,11 @@ def serve(name, drafting, turn):
                     whole.update(a['text'].encode())
                     if args.answers:
                         (args.answers / f'{drafting}-{turn}-{name}-{what}-{i}.txt').write_text(a['text'])
-            rows = measure((name, model), note)
-            print(f'    all answers: {whole.hexdigest()[:8]}', flush=True)
-            return rows
+            rows, work = measure((name, model), note)
+            print(f'    all answers: {whole.hexdigest()[:8]}, tokens: {sum(work.values())}', flush=True)
+            if name == 'hf2q':
+                texts.add(whole.hexdigest())
+            return rows, work
         finally:
             server.terminate()
             server.wait()
@@ -178,6 +184,7 @@ def serve(name, drafting, turn):
 if args.answers:
     args.answers.mkdir()
 print('hf2q file', hashlib.sha256(Path(args.hf2q).read_bytes()).hexdigest(), 'prompts', hashlib.sha256(TEXT.encode()).hexdigest()[:8], flush=True)
+texts = set()
 programs, behind = ['hf2q'] + ['mlx-serve'] * bool(args.mlx_serve), False
 for drafting in args.drafting.split(','):
     found = {name: [] for name in programs}
@@ -185,15 +192,17 @@ for drafting in args.drafting.split(','):
         for name in programs if turn % 2 == 0 else programs[::-1]:
             print(f'drafting {drafting}, round {turn + 1} of {args.rounds}: {name}', flush=True)
             found[name].append(serve(name, drafting, turn))
-            print('    ' + ' | '.join(f'{k} {v:.1f}' for k, v in found[name][-1].items()), flush=True)
+            print('    ' + ' | '.join(f'{k} {v:.1f}' for k, v in found[name][-1][0].items()), flush=True)
     print(f'\n| drafting {drafting}, tokens/s | ' + ' | '.join(programs) + ' | |\n|' + '---|' * (len(programs) + 2))
-    for row in found['hf2q'][0]:
-        runs = [[r[row] for r in found[name]] for name in programs]
+    for row in found['hf2q'][0][0]:
+        runs = [[r[row] for r, _ in found[name]] for name in programs]
+        same = len({work.get(row) for name in programs for _, work in found[name]}) == 1
         middle, verdict = [statistics.median(r) for r in runs], ''
         if len(runs) == 2:
-            clear = min(runs[0]) > max(runs[1])
-            verdict = ('faster' if clear else 'SLOWER' if middle[0] <= middle[1] else 'NOT CLEAR') + f' {middle[0] / middle[1] - 1:+.1%}'
+            clear = same and min(runs[0]) > max(runs[1])
+            verdict = ('faster' if clear else 'NOT THE SAME NUMBER OF TOKENS' if not same else 'SLOWER' if middle[0] <= middle[1] else 'NOT CLEAR') + f' {middle[0] / middle[1] - 1:+.1%}'
             behind |= not clear
         print(f'| {row} | ' + ' | '.join(f'{m:,.0f}' if m >= 1000 else f'{m:.1f}' for m in middle) + f' | {verdict} |')
     print(flush=True)
+print('hf2q wrote the same answers in every round' if len(texts) == 1 else f'hf2q wrote {len(texts)} different sets of answers')
 sys.exit(1 if behind else 0)

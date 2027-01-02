@@ -232,7 +232,7 @@ kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bflo
     threadgroup half4 *parts = reinterpret_cast<threadgroup half4 *>(scores);
     threadgroup bfloat4 *asked = reinterpret_cast<threadgroup bfloat4 *>(scores + C * Q / 4);
     threadgroup float *scale = reinterpret_cast<threadgroup float *>(asked + Q * D / 4);
-    threadgroup uint *moved = reinterpret_cast<threadgroup uint *>(scale + Q);
+    threadgroup atomic_uint *moved = reinterpret_cast<threadgroup atomic_uint *>(scale + Q);
     const uint row = g.y * 4, last = p.a + p.rows - 1;
     device const uint *blocks = list + g.y * LIST + 1;
     const uint count = blocks[-1];
@@ -245,8 +245,12 @@ kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bflo
     const ushort part = cell[0] / 4, line = cell[1];
     float sums[2][16] = {};
     float4 top = LOWEST, sum = 0;
-    if (sg == 0 && lane == 0) moved[0] = 0;
-    UNROLL for (ushort i = 0; i < Q * D / 4 / 256; ++i) asked[i * 256 + sg * 32 + lane] = mine[i * 256 + sg * 32 + lane];
+    if (sg == 0 && lane == 0) atomic_store_explicit(moved, 0, memory_order_relaxed);
+    UNROLL for (ushort i = 0; i < Q * D / 4 / 256; ++i) {
+        const ushort to = i * 256 + sg * 32 + lane;
+        // The last tile can have fewer than four rows.
+        asked[to] = row + to / (8 * D / 4) < p.rows ? mine[to] : bfloat4(0.0bf);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // The place of a key of this step among all keys.
     auto place = [&](uint at, ushort key) {
@@ -284,7 +288,7 @@ kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bflo
         const bool4 rise = peak > top + 8.0f;
         const float4 fade = select(float4(1.0f), exp(top - peak), rise);
         top = select(top, peak, rise);
-        if (lane == 0) { if (any(rise)) moved[0] = at + 1; UNROLL for (ushort i = 0; i < 4; ++i) scale[sg * 4 + i] = fade[i]; }
+        if (lane == 0) { if (any(rise)) atomic_store_explicit(moved, at + 1, memory_order_relaxed); UNROLL for (ushort i = 0; i < 4; ++i) scale[sg * 4 + i] = fade[i]; }
         float4 add = 0;
         UNROLL for (ushort j = 0; j < C / 32; ++j) {
             const half4 e = half4(exp(s[j] - top));
@@ -293,7 +297,7 @@ kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bflo
         }
         sum = sum * fade + simd_sum(add);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (moved[0] == at + 1)
+        if (atomic_load_explicit(moved, memory_order_relaxed) == at + 1)
             UNROLL for (ushort h = 0; h < 2; ++h) UNROLL for (ushort j = 0; j < 2; ++j) {
                 const float f = scale[16 * h + line + 8 * j];
                 UNROLL for (ushort t = 0; t < 4; ++t) { sums[h][4 * j + t] *= f; sums[h][8 + 4 * j + t] *= f; }
