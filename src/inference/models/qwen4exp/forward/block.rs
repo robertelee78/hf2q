@@ -589,6 +589,12 @@ impl Run<'_, '_, '_> {
         self.steer_streams(layer, x)
     }
 
+    /// Only what an attention layer saves for later rows.
+    pub fn keys(&mut self, w: &Block, layer: usize, x: &mut Streams) -> Result<()> {
+        self.read(w, ATTN, x, self.pass.cut(&w.all(QSA_IN)?, self.rows))?;
+        self.heads(w, layer, false)
+    }
+
     fn delta(&mut self, w: &Block, layer: usize) -> Result<()> {
         let (s, rows) = (self.s, self.rows);
         let index = layer - layer / 4;

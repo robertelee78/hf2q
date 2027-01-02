@@ -20,9 +20,9 @@ Speeds are for an M5 Ultra unless it says otherwise. mlx-serve is version 26.12.
 - Several agents with DeepSeek V4.1 Flash-1214 write faster with drafting. Four agents together, averaged over 20 questions, write 139 to 148 tokens per second at 5,000, 40,000 and 60,000 tokens each (mlx-serve 119 to 123). The text is the same as without drafting. hf2q also stops drafting for an agent only after several poor rounds, not after one.
 - With drafting off, agents that are writing get more of the time while another agent's prompt is read: one agent writes 16.6 tokens per second instead of 12.2 (mlx-serve 15.6). The prompt is read at 3,644 tokens per second instead of 3,990 (mlx-serve 2,295).
 - Qwen4: an agent that writes while another agent's long prompt is read is no longer held back. On an M5 Ultra it writes 75 tokens per second with drafting instead of 58 (mlx-serve 65), and the prompt is read at 7,421 tokens per second instead of 7,974 (mlx-serve 5,445).
-- Qwen4: several agents that start at once get their prompts read faster. Four prompts of 5,000 tokens with drafting are read at 11,043 tokens per second instead of 10,143 (mlx-serve 9,558).
-- Qwen4 writes at a steady speed. Without drafting, four agents with 40,000 tokens each wrote 360 to 369 tokens per second, in some runs only 342. Now it is 370 in every round (mlx-serve 345).
-- Qwen4 on an M5 Max with 128 GB reads a long new prompt with drafting on as fast as with it off: 40,000 tokens at 5,544 tokens per second (mlx-serve 5,473).
+- Qwen4 reads long prompts with less work on Macs with an M5 chip: attention takes little more than half the GPU time. A prompt of 40,000 tokens without drafting is read at 11,712 tokens per second (mlx-serve 9,837), on an M5 Max with 128 GB at 5,517 (4,920). Sums are now added in another order, so an answer to a long prompt can have other words than with 0.1.41. In nine tests with random numbers the error against an exact calculation was the same as before.
+- Qwen4: several agents that start at once get their prompts read faster. Four prompts of 40,000 tokens without drafting are read at 11,740 tokens per second (mlx-serve 9,614), on an M5 Max at 5,365 (4,697).
+- Qwen4 writes at a steady speed: four agents with 40,000 tokens each write 367 to 368 tokens per second without drafting in each of three rounds (mlx-serve 340 to 344) and 391 with it (340). One processor core stays busy while text is written.
 
 ## [0.1.41]
 

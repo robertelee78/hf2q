@@ -93,9 +93,15 @@ version and candidate run ID. A failed smoke produces no record. Normal
 independent task review and explicit owner release authorization remain;
 there are no promotion certificates or machine-parsed AWA verdicts.
 
-Then, on a Mac users have and that does nothing else, run the same downloaded
-executable against mlx-serve and through a real omp session. Both MUST be done
-before the owner is asked to publish, and the owner MUST see the table:
+`scripts/release_speed_check.py` is the only speed test, for builds during
+development and for the signed file: the same prompts, the same rows, the same
+rule for "faster". A release file MUST NOT be signed before a development build
+of the same source is "faster" in every row on each Mac the release names, or
+the owner has accepted the row as it is.
+
+Then, on a Mac that does nothing else, run the same downloaded executable
+against mlx-serve and through a real omp session. Both MUST be done before the owner is asked to publish, and the
+owner MUST see the tables:
 
 ```bash
 scripts/release_speed_check.py candidate-<run-id>/signed/hf2q-aarch64-apple-darwin <model> --mlx-serve <mlx-serve>
@@ -109,9 +115,11 @@ look at the screens it prints. They MUST look the same for every family:
 HF2Q_BIN=candidate-<run-id>/signed/hf2q-aarch64-apple-darwin scripts/serve_screen_check.py <model>
 ```
 
-Do the speed and omp checks for each model family the release changes. A row that is slower than
-mlx-serve, or a fault in the omp session, is fixed first or shown to the owner
-as what it is. A speed measured on another build does not count.
+Do the speed and omp checks for each model family the release changes. The one
+exception to measuring the signed file itself: an earlier result of the same test stays valid for a model as long as no code that
+this model runs, and no setting or dependency it uses, has changed since; name
+the commit it was measured on. A row that is slower than mlx-serve, or a fault
+in the omp session, is fixed first or shown to the owner as what it is.
 
 Promote that tested candidate:
 
