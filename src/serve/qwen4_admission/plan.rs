@@ -18,12 +18,16 @@ pub(super) struct Weights {
     /// The image encoder widened to F32, when a projector is present.
     pub projector: u64,
     pub largest_root: u64,
+    /// Matrices unpacked for long prompts, in memory that is set aside for
+    /// conversations. They go as soon as conversations need it.
+    pub borrowed: u64,
 }
 
 impl Weights {
     /// Best first: with the unpacked matrices for long prompts and the small
-    /// output matrix for drafts, without the first, and without both.
-    pub fn new(files: &std::sync::Arc<Files>, matrix_units: bool) -> Result<Vec<Self>> {
+    /// output matrix for drafts, without the first, and without both. Also
+    /// returns the bytes of the unpacked matrices.
+    pub fn new(files: &std::sync::Arc<Files>, matrix_units: bool) -> Result<(Vec<Self>, u64)> {
         let source = Source::new(files.clone())?;
         let body = source.weight_bytes()? as u64;
         let sketch = source.sketch_bytes()? as u64;
@@ -40,8 +44,9 @@ impl Weights {
             projector,
             // The gate and up projections of one layer's experts in BF16.
             largest_root: 1 << 30,
+            borrowed: 0,
         };
-        Ok(extras.into_iter().map(weights).collect())
+        Ok((extras.into_iter().map(weights).collect(), open))
     }
 }
 

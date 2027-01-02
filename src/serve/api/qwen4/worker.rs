@@ -70,7 +70,7 @@ impl<'d> Lane<'d> {
             .load(charge.placement, charge.envelope, Some(device), shutdown)?;
         ensure!(table.charge() == charge, "Qwen4 reader charge changed");
         load_stage(LoadStage::ModelLoad);
-        let mut graph = source.load(device, runtime.weights)?;
+        let mut graph = source.load(device, runtime.weights, runtime.borrowed != 0)?;
         ensure!(
             graph.weight_bytes() == runtime.weights,
             "Qwen4 root charge changed"
@@ -134,7 +134,7 @@ impl<'d> Lane<'d> {
 
     /// `None` when it is faster to wait for a running request; see `begin`.
     pub(super) fn place(&mut self, req: &Request, want: &[u8]) -> Result<Option<Place>> {
-        let found = self.conversations.begin(self.device, req, want)?;
+        let found = self.conversations.begin(self.device, &mut self.graph, req, want)?;
         Ok(found.map(|(slot, cached)| Place {
             slot,
             cached,

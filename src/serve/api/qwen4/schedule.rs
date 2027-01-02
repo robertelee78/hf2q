@@ -172,7 +172,7 @@ impl Schedule<'_, '_> {
             let req = &turn.decoder.req;
             let rows = place.cursor + grants[i] + PROPOSALS;
             let prompt = req.prompt.len() + PROPOSALS;
-            let room = lane.conversations.reserve(lane.device, place.slot, rows, prompt, grants[i]);
+            let room = lane.conversations.reserve(lane.device, &mut lane.graph, place.slot, rows, prompt, grants[i]);
             if let Err(error) = room {
                 tracing::error!("Qwen4 request failed: no memory for its conversation: {error:#}");
                 let text = "this Mac has no memory left for this conversation; try again when other programs have freed some";
@@ -381,8 +381,8 @@ impl Schedule<'_, '_> {
                     continue;
                 }
                 // Nobody waits: get ready for new conversations.
-                let ready = &mut self.lane.conversations;
-                if jobs.is_empty() && ready.prepare(self.lane.device).unwrap_or(false) {
+                let lane = &mut self.lane;
+                if jobs.is_empty() && lane.conversations.prepare(lane.device, &mut lane.graph).unwrap_or(false) {
                     continue;
                 }
                 let Some(job) = jobs.blocking_recv() else {

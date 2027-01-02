@@ -287,6 +287,15 @@ impl Graph<'_> {
         pass.wait(usize::MAX)
     }
 
+    /// Give the memory of the unpacked matrices back. Nothing runs meanwhile.
+    pub fn close_matrices(&mut self) {
+        for lin in self.blocks.iter_mut().chain(&mut self.draft).flat_map(Block::matrices) {
+            lin.wide = None;
+        }
+        // Metal holds them until its list of live memory is committed.
+        self.gpu.device.prepare_pending_residency();
+    }
+
     pub fn weight_bytes(&self) -> usize {
         self.weight_bytes
     }
