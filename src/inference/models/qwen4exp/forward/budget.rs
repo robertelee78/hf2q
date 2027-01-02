@@ -170,8 +170,7 @@ pub fn allot(
         // They come shortest first, unless a long one had to wait.
         let short = prompts.iter().take_while(|p| p.1 <= PIECE).count();
         if answers.is_empty() {
-            // The wide window is for one prompt with nothing beside it.
-            left = if demand.len() == 1 { capacity } else { capacity.min(super::WINDOW) };
+            left = capacity;
             // Short ones do not wait for rows of a long one in their window.
             if short > 0 {
                 prompts.truncate(short);
@@ -188,6 +187,8 @@ pub fn allot(
                 n => n,
             };
             left -= rows[lane];
+            // A wide window is for one prompt. Others only fill a normal one.
+            left = left.min(super::WINDOW.saturating_sub(rows.iter().sum()));
         }
         return Ok(rows);
     }

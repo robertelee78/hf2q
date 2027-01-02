@@ -192,6 +192,8 @@ kernel void q4_score_tensor(constant Params &p [[buffer(0)]], device half *q [[b
     constexpr int M = 64, N = 32;
     const uint block = g.x * M, row = g.y * N;
     const int m = min(uint(M), p.b - block), n = min(uint(N), p.rows - row);
+    // No row of this tile comes after any of its blocks.
+    if (block >= (p.a + row + n) / 4) return;
     typedef dextents<int, 2> Size;
     typedef array<int, 2> Step;
     typedef tensor<device half, Size, tensor_inline> Half;

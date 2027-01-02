@@ -153,6 +153,7 @@ impl<'d> Gpu<'d> {
             encoder: self.device.command_encoder()?,
             sent: Vec::new(),
             f16: self.tensor,
+            awake: false,
             gpu: self,
         })
     }
@@ -181,6 +182,9 @@ fn params(w: &Bank, rows: usize) -> GgmlQuantizedMatmulIdParams {
     }
 }
 
+/// A short window takes less time than this.
+const AWAKE: std::time::Duration = std::time::Duration::from_millis(40);
+
 /// Command buffers in submission order. All of them end before the pass
 /// does, also after an error: their scratch belongs to the graph.
 pub(super) struct Pass<'g, 'd> {
@@ -189,6 +193,9 @@ pub(super) struct Pass<'g, 'd> {
     sent: Vec<CommandEncoder>,
     /// Whether products may read F16 rows, see "halves".
     pub f16: bool,
+    /// Whether "wait" keeps its thread awake: the window is a short one, and a
+    /// thread that sleeps in each of them soon runs on a slow core.
+    pub awake: bool,
 }
 
 impl Drop for Pass<'_, '_> {
@@ -266,7 +273,12 @@ impl Pass<'_, '_> {
     /// The first `count` commands are complete and their results can be read.
     pub fn wait(&mut self, count: usize) -> Result<()> {
         // Also after an error: later commands still use the scratch.
-        let done = self.sent.drain(..count.min(self.sent.len()));
+        let count = count.min(self.sent.len());
+        if let Some(last) = self.sent[..count].last().filter(|_| self.awake) {
+            // An error is reported below.
+            let _ = last.watch_until_completed(AWAKE);
+        }
+        let done = self.sent.drain(..count);
         let done = done.map(|command| command.wait_until_completed());
         Ok(done.fold(Ok(()), |first, next| first.and(next))?)
     }

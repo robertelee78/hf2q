@@ -25,6 +25,9 @@ const CLOSE: usize = 256;
 pub(super) struct Slot {
     cache: Option<Cache>,
     journal: Option<Journal>,
+    /// What has been copied of `cache` while nobody waited, for the time when
+    /// another conversation takes this slot.
+    copy: Vec<Vec<u8>>,
     /// Ascending rows, all within `cache`.
     marks: Vec<Mark>,
     /// Rows of the running prompt that still get a mark, ascending.
@@ -139,6 +142,11 @@ impl Slot {
         self.cuts.iter().copied().filter(reached).max().unwrap_or(0)
     }
 
+    /// Memory that `copy` takes.
+    fn copied(&self) -> usize {
+        self.copy.iter().map(Vec::capacity).sum()
+    }
+
     pub(super) fn cache(&mut self) -> Result<&mut Cache> {
         self.cache.as_mut().context("Qwen4 slot not active")
     }
@@ -202,6 +210,9 @@ impl Slot {
             self.cache()?.rewind(&mark.context("missing Qwen4 mark")?)?;
         }
         self.marks.retain(|m| m.rows() <= rows);
+        if let Some(cache) = &self.cache {
+            cache.settled(&mut self.copy);
+        }
         if let Some(journal) = &mut self.journal {
             if parts {
                 journal.fork(rows);
@@ -217,6 +228,7 @@ impl Slot {
         if let Some(journal) = &mut self.journal {
             journal.reset();
         }
+        self.copy = Vec::new();
         self.marks.clear();
         self.near = 0;
         self.asked = 0;
@@ -277,13 +289,6 @@ fn whole_groups(want: &[u8], cuts: Vec<usize>, cached: usize, limit: usize) -> V
     kept
 }
 
-/// Forget the oldest copies until the rest take `budget` bytes at most.
-fn make_room(stash: &mut Vec<Stash>, budget: usize) {
-    while stash.iter().map(Stash::bytes).sum::<usize>() > budget {
-        stash.remove(0);
-    }
-}
-
 /// Where the beginning of a prompt comes from, when not from its own slot.
 enum Source {
     /// With the rows that memory had.
@@ -299,8 +304,6 @@ pub(super) struct Conversations {
     slots: Vec<Slot>,
     /// Oldest first.
     stash: Vec<Stash>,
-    /// The slot that the next new conversation takes, and its copy so far.
-    leaving: Option<(usize, Vec<Vec<u8>>)>,
     /// Memory reserved for the stash, and the most it takes while the slots
     /// leave some of theirs.
     own: usize,
@@ -339,6 +342,7 @@ impl Conversations {
                 .map(|_| Slot {
                     cache: None,
                     journal: journal(),
+                    copy: Vec::new(),
                     marks: Vec::new(),
                     cuts: Vec::new(),
                     near: 0,
@@ -352,7 +356,6 @@ impl Conversations {
                 })
                 .collect(),
             stash: Vec::new(),
-            leaving: None,
             own: runtime.stash,
             parked: runtime.parked,
             clock: 0,
@@ -406,26 +409,61 @@ impl Conversations {
         Ok(self.make_ready(device)? || self.copy_ahead()?)
     }
 
-    /// The idle slot that a new conversation takes: the emptiest or oldest.
-    fn oldest(&self) -> Option<usize> {
-        let idle = self.slots.iter().enumerate().filter(|(_, s)| !s.busy);
-        idle.min_by_key(|(_, s)| (s.rows() != 0, s.used)).map(|(i, _)| i)
+    /// The idle slots, in the order in which new conversations take them: the
+    /// emptiest or oldest first.
+    fn idle(&self) -> Vec<usize> {
+        let mut idle: Vec<_> = (0..self.slots.len()).filter(|&i| !self.slots[i].busy).collect();
+        idle.sort_by_key(|&i| (self.slots[i].rows() != 0, self.slots[i].used));
+        idle
     }
 
-    /// Copy a part of the conversation that must leave its slot next, if the
-    /// copy fits without another one being forgotten for it.
+    /// Copy a part of the conversations that must leave their slots next, if the
+    /// copies fit without another one being forgotten for them. Several agents
+    /// may start at once. A copy stays good while its conversation goes on, so
+    /// only what is new gets copied after each answer.
     fn copy_ahead(&mut self) -> Result<bool> {
-        let Some(i) = self.oldest().filter(|&i| self.slots[i].rows() > SMALL) else {
-            return Ok(false);
-        };
-        let slot = &self.slots[i];
-        let cache = slot.cache.as_ref().context("Qwen4 slot not active")?;
-        let held = self.stash.iter().map(Stash::bytes).sum::<usize>();
-        if held + cache.stash_bytes(&slot.marks)? > self.budget(i, 0)? {
-            return Ok(false);
+        let mut held = self.held();
+        for i in self.idle() {
+            let slot = &self.slots[i];
+            if slot.rows() <= SMALL {
+                continue;
+            }
+            let cache = slot.cache.as_ref().context("Qwen4 slot not active")?;
+            held += cache.stash_bytes(&slot.marks)?.saturating_sub(slot.copied());
+            if held > self.budget(i, 0)? {
+                return Ok(false);
+            }
+            let slot = &mut self.slots[i];
+            if let (Some(cache), copy) = (&slot.cache, &mut slot.copy) {
+                if cache.copy_ahead(copy, STEP)? {
+                    return Ok(true);
+                }
+            }
         }
-        let (_, copy) = self.leaving.get_or_insert_with(|| (i, Vec::new()));
-        cache.copy_ahead(copy, STEP)
+        Ok(false)
+    }
+
+    /// Bytes of all conversations in memory outside the slots.
+    fn held(&self) -> usize {
+        self.stash.iter().map(Stash::bytes).sum::<usize>() + self.slots.iter().map(Slot::copied).sum::<usize>()
+    }
+
+    /// Forget the oldest conversations until the rest take `budget` bytes at
+    /// most, but first the copies of those that are still in a slot. Returns
+    /// the last one forgotten.
+    fn make_room(&mut self, budget: usize) -> Option<Stash> {
+        let mut order: Vec<_> = (0..self.slots.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.slots[i].used));
+        for i in order {
+            if self.held() > budget {
+                self.slots[i].copy = Vec::new();
+            }
+        }
+        let mut last = None;
+        while self.held() > budget && !self.stash.is_empty() {
+            last = Some(self.stash.remove(0));
+        }
+        last
     }
 
     /// Set up one plane of a new conversation's memory: all of them take 30 ms.
@@ -471,7 +509,7 @@ impl Conversations {
         };
         // Parked conversations make way for one that needs its memory.
         let budget = self.budget(i, next)?;
-        make_room(&mut self.stash, budget);
+        self.make_room(budget);
         self.slots[i].room = next;
         let cache = self.slots[i].cache()?;
         if have < rows.min(context) {
@@ -540,7 +578,7 @@ impl Conversations {
             return Ok(None);
         }
 
-        let oldest = self.oldest().context("no idle Qwen4 slot")?;
+        let oldest = self.idle().first().copied().context("no idle Qwen4 slot")?;
         // The same conversation goes on where it is. A different one that
         // only shares a beginning gets the emptiest slot.
         let stays = own.filter(|&i| {
@@ -624,15 +662,12 @@ impl Conversations {
         want: &[u8],
     ) -> Result<usize> {
         let stays = source.is_none() && rows > 0;
-        // The slot may change now, so the copy is used here or not at all.
-        let copy = self.leaving.take().filter(|(i, _)| *i == dest);
-        let copy = copy.map_or_else(Vec::new, |(_, copy)| copy);
         if self.slots[dest].rows() - if stays { rows } else { 0 } > SMALL {
             let held = match &source {
                 Some(Source::Stash(stash)) => stash.bytes(),
                 _ => 0,
             };
-            self.keep(dest, held, copy)?;
+            self.keep(dest, held)?;
         }
         let slot = &mut self.slots[dest];
         if stays {
@@ -658,6 +693,9 @@ impl Conversations {
         match source {
             None => (),
             Some(Source::Disk(least)) => {
+                // A saved conversation may be longer than what it shares with
+                // this prompt, and needs memory for all of it first.
+                self.slots.iter_mut().for_each(|slot| slot.copy = Vec::new());
                 let slot = &mut self.slots[dest];
                 let saved = match (&mut slot.journal, &mut slot.cache) {
                     (Some(journal), Some(cache)) => {
@@ -699,7 +737,7 @@ impl Conversations {
                 // Still a different conversation, unless this continues it.
                 if source.marks.last().is_some_and(|end| end.rows() > rows + SMALL) {
                     if let Some(rest) = self.budget(dest, rows)?.checked_sub(source.bytes()) {
-                        make_room(&mut self.stash, rest);
+                        self.make_room(rest);
                         self.stash.push(source);
                     }
                 }
@@ -714,7 +752,7 @@ impl Conversations {
 
     /// Copy a slot's conversation to memory, unless it is larger than what is
     /// allowed next to the `held` bytes of a copy in use.
-    fn keep(&mut self, i: usize, held: usize, copy: Vec<Vec<u8>>) -> Result<()> {
+    fn keep(&mut self, i: usize, held: usize) -> Result<()> {
         let slot = &self.slots[i];
         let Some(cache) = &slot.cache else {
             return Ok(());
@@ -724,8 +762,12 @@ impl Conversations {
         if bytes > budget {
             return Ok(());
         }
-        make_room(&mut self.stash, budget - bytes);
-        match cache.stash(slot.marks.clone(), copy) {
+        // The copy is a part of these bytes, and used here or not at all.
+        let copy = std::mem::take(&mut self.slots[i].copy);
+        let old = self.make_room(budget - bytes);
+        let slot = &self.slots[i];
+        let cache = slot.cache.as_ref().context("Qwen4 slot not active")?;
+        match cache.stash(slot.marks.clone(), copy, old) {
             Ok(stash) => self.stash.push(stash),
             // Without the copy that conversation is read again.
             Err(error) => tracing::warn!("Qwen4 conversation not kept in memory: {error:#}"),

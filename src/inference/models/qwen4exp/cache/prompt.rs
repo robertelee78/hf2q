@@ -157,9 +157,27 @@ impl Cache {
         Ok(false)
     }
 
-    /// `copy` is what `copy_ahead` has copied of these rows, or empty.
-    pub(crate) fn stash(&self, mut marks: Vec<Mark>, mut copy: Vec<Vec<u8>>) -> Result<Stash> {
+    /// What a copy can keep when this conversation goes on: rows that do not
+    /// change any more.
+    pub(crate) fn settled(&self, copy: &mut [Vec<u8>]) {
+        for (plane, out) in self.plan.planes().iter().zip(copy) {
+            let end = plane.undo(self.progress).start;
+            // It may have room for more than has been copied yet.
+            out.truncate(end);
+            out.shrink_to(end);
+        }
+    }
+
+    /// `copy` is what `copy_ahead` has copied of these rows, or empty. `old`: a
+    /// forgotten conversation, whose memory is ready to be written.
+    pub(crate) fn stash(&self, mut marks: Vec<Mark>, mut copy: Vec<Vec<u8>>, old: Option<Stash>) -> Result<Stash> {
         copy.resize_with(self.storage.len(), Vec::new);
+        for (out, mut old) in copy.iter_mut().zip(old.into_iter().flat_map(|old| old.planes)) {
+            if out.is_empty() {
+                old.clear();
+                *out = old;
+            }
+        }
         let live = self.planes()?;
         let planes = self.plan.planes().par_iter().zip(live).zip(copy);
         let planes = planes
@@ -167,6 +185,7 @@ impl Cache {
                 let end = plane.undo(self.progress).start;
                 out.try_reserve_exact(end - out.len())?;
                 out.extend_from_slice(&src[out.len()..end]);
+                out.shrink_to(end);
                 Ok(out)
             })
             .collect::<Result<_>>()?;
