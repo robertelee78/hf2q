@@ -463,6 +463,7 @@ impl Graph<'_> {
             .collect();
         let mut pass = self.gpu.pass()?;
         pass.f16 &= !self.exact;
+        pass.awake = rows <= SMALL;
         let blocks = &self.blocks;
         // A model pruned of its n-gram table has no matrices for it either.
         let ngrams = blocks[PLE_LAYER].has("ple_key_value");
@@ -853,6 +854,7 @@ impl Graph<'_> {
             let s = &self.scratch;
             let rows = lead.len();
             let mut pass = self.gpu.pass()?;
+            pass.awake = true;
             let mut run = Run { pass: &mut pass, s, caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
             for (span, rows) in std::mem::take(&mut undo) {
                 run.rewind(*span, *rows)?;
