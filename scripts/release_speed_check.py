@@ -6,8 +6,8 @@ release_speed_check.py HF2Q MODEL --mlx-serve PROGRAM [--mlx-model DIR] [--draft
 Every row gives both programs the same new prompts and lets both write the same number of tokens. Reading is the time
 until the first text of a new prompt. Writing is measured apart, with the same prompts sent again. One program at a
 time, in turns; the Mac on mains power with nothing else on it. hf2q starts as a user starts it, with no settings.
-"faster": the slowest round of hf2q is ahead of the fastest round of mlx-serve, and both wrote the same number of
-tokens. Everything else ends with exit 1. Read some of the answers (--answers): this does not judge what they say.
+"faster": the slowest round of hf2q is ahead of the fastest round of mlx-serve, and both read and wrote the same number
+of tokens. Everything else ends with exit 1. Read some of the answers (--answers): this does not judge what they say.
 """
 import argparse, hashlib, json, os, signal, socket, statistics, subprocess, sys, tempfile, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -106,13 +106,15 @@ def measure(who, note):
                 time.sleep(0.5)
                 a = together(who, prompts, WRITE)
                 start, end = max(x['at'][0][0] for x in a), min(x['at'][-1][0] for x in a)
+                if end <= start:
+                    sys.exit('an agent ended before all of them wrote: this row means nothing')
                 made += written(a, start, end)
                 spent += end - start
                 total += sum(x['tokens'] for x in a)
                 note(f'{agents}-{size}-{turn}', a)
             what = f"{agents} agent{'s' * (agents > 1)}, {size // 1000}K"
             rows[f'{what}: reading'], rows[f'{what}: writing'] = tokens / seconds, made / spent
-            work[f'{what}: writing'] = total
+            work[f'{what}: reading'], work[f'{what}: writing'] = tokens, total
     for writers in numbers(args.writers):
         tokens = seconds = made = 0
         for turn in range(2):
@@ -133,6 +135,7 @@ def measure(who, note):
             note(f'writers-{writers}-{turn}', a)
         what = f"40K read while {writers} write{'s' * (writers == 1)}"
         rows[f'{what}: reading'], rows[f'{what}: writing'] = tokens / seconds, made / seconds
+        work[f'{what}: reading'] = work[f'{what}: writing'] = tokens
     return rows, work
 
 
@@ -172,7 +175,7 @@ def serve(name, drafting, turn):
                     if args.answers:
                         (args.answers / f'{drafting}-{turn}-{name}-{what}-{i}.txt').write_text(a['text'])
             rows, work = measure((name, model), note)
-            print(f'    all answers: {whole.hexdigest()[:8]}, tokens: {sum(work.values())}', flush=True)
+            print(f'    all answers: {whole.hexdigest()[:8]}', flush=True)
             if name == 'hf2q':
                 texts.add(whole.hexdigest())
             return rows, work
@@ -196,7 +199,9 @@ for drafting in args.drafting.split(','):
     print(f'\n| drafting {drafting}, tokens/s | ' + ' | '.join(programs) + ' | |\n|' + '---|' * (len(programs) + 2))
     for row in found['hf2q'][0][0]:
         runs = [[r[row] for r, _ in found[name]] for name in programs]
-        same = len({work.get(row) for name in programs for _, work in found[name]}) == 1
+        # Chat templates can differ by a few tokens, so prompts only need to be equal within 1 %.
+        done = [work[row] for name in programs for _, work in found[name]]
+        same = min(done) >= max(done) * (0.99 if 'read' in row else 1)
         middle, verdict = [statistics.median(r) for r in runs], ''
         if len(runs) == 2:
             clear = same and min(runs[0]) > max(runs[1])
