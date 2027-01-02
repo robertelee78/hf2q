@@ -211,132 +211,124 @@ kernel void q4_score_tensor(constant Params &p [[buffer(0)]], device half *q [[b
     sum.store(tensor<device float, Size, tensor_inline>(scores + ulong(row) * p.b + block, Size(m, n), Step({1, int(p.b)})));
 }
 
-// Eight query heads of four rows against 64 keys of one key head at a time,
-// 64 dimensions at a time. a: committed rows. b: cut, 2 for F16. "list" has a tile's blocks in
+// Eight query heads of four rows against the keys of one key head, C at a time.
+// First each SIMD group multiplies the queries with its own keys, then it takes the
+// softmax of four queries, then it adds up its own 32 dimensions of the values. So
+// the groups wait for each other only twice for C keys. Lanes load their own elements
+// of the operands, at the places of the M5 family.
+// a: committed rows. b: cut, 2 for F16. "list" has a tile's blocks in
 // ascending order, after their number: bits 28 and up tell which of its rows
 // may see the block.
 kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bfloat *q [[buffer(1)]],
                              device const bfloat *keys [[buffer(2)]], device const bfloat *values [[buffer(3)]],
                              device const uint *list [[buffer(4)]], device const float *gate [[buffer(5)]],
-                             device float *out [[buffer(6)]], threadgroup bfloat *stage [[threadgroup(0)]],
+                             device float *out [[buffer(6)]], threadgroup float4 *scores [[threadgroup(0)]],
                              device atomic_uint *broken [[buffer(7)]],
                              uint2 g [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                              ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr ushort Q = 32, C = 64, W = 64, SGS = 8, OWN = Q / SGS;
-    threadgroup float *scores = reinterpret_cast<threadgroup float *>(stage + 2 * C * W);
-    threadgroup half *parts = reinterpret_cast<threadgroup half *>(scores + Q * C);
-    threadgroup float *scale = reinterpret_cast<threadgroup float *>(parts + Q * C);
+    constexpr ushort Q = 32, SGS = 8, C = 96, OWN = 16, D = 256;
+    typedef vec<bfloat, 4> bfloat4;
+    // A score's place holds its part afterwards.
+    threadgroup half4 *parts = reinterpret_cast<threadgroup half4 *>(scores);
+    threadgroup bfloat4 *asked = reinterpret_cast<threadgroup bfloat4 *>(scores + C * Q / 4);
+    threadgroup float *scale = reinterpret_cast<threadgroup float *>(asked + Q * D / 4);
     threadgroup uint *moved = reinterpret_cast<threadgroup uint *>(scale + Q);
-    const ushort tid = sg * 32 + lane;
     const uint row = g.y * 4, last = p.a + p.rows - 1;
     device const uint *blocks = list + g.y * LIST + 1;
     const uint count = blocks[-1];
-    device bfloat *mine = const_cast<device bfloat *>(q) + ulong(g.x * p.rows + row) * 2048;
+    device const bfloat4 *mine = reinterpret_cast<device const bfloat4 *>(q + ulong(g.x * p.rows + row) * 2048);
+    device const bfloat4 *from[2] = {reinterpret_cast<device const bfloat4 *>(keys + g.x * D), reinterpret_cast<device const bfloat4 *>(values + g.x * D)};
+    // Of 16 columns this lane has the four of "part", and of 8 rows "line".
+    const ushort part = ((lane >> 2) & 2) | (lane & 1), line = ((lane >> 2) & 4) | ((lane >> 1) & 3);
 
-    typedef tensor<device bfloat, dextents<int, 2>, tensor_inline> Rows;
-    typedef tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> Tile;
-    typedef tensor<threadgroup half, dextents<int, 2>, tensor_inline> Parts;
-    matmul2d<matmul2d_descriptor(Q, C, W, false, true, false, matmul2d_descriptor::mode::multiply_accumulate),
-             execution_simdgroups<SGS>> dot_keys;
-    matmul2d<matmul2d_descriptor(Q, W, C, false, false, false, matmul2d_descriptor::mode::multiply_accumulate),
-             execution_simdgroups<SGS>> add_values;
-    auto o0 = add_values.template get_destination_cooperative_tensor<Parts, Tile, float>();
-    auto o1 = o0, o2 = o0, o3 = o0;
-    const ushort cells = o0.get_capacity();
-    for (ushort i = 0; i < cells; ++i) o0[i] = o1[i] = o2[i] = o3[i] = 0.0f;
-    float top[OWN], sum[OWN];
-    for (ushort i = 0; i < OWN; ++i) { top[i] = LOWEST; sum[i] = 0; }
-    if (tid == 0) moved[0] = 0;
+    matmul2d<matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> dot_keys;
+    matmul2d<matmul2d_descriptor(16, 32, 16, true, false, false, matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> add_values;
+    float sums[2][16] = {};
+    float4 top = LOWEST, sum = 0;
+    if (sg == 0 && lane == 0) moved[0] = 0;
+    UNROLL for (ushort i = 0; i < Q * D / 4 / 256; ++i) asked[i * 256 + sg * 32 + lane] = mine[i * 256 + sg * 32 + lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // The place of a key of this step among all keys.
+    auto place = [&](uint at, ushort key) {
+        const uint entry = at + key / 4;
+        return ulong(entry < count ? min((blocks[entry] & 0xfffffffu) * 4 + key % 4, last) : 0) * 128;
+    };
 
     for (uint at = 0; at < count; at += C / 4) {
-        const uint entry = at + tid / 16;
-        const uint col = entry < count ? min((blocks[entry] & 0xfffffffu) * 4 + tid / 4 % 4, last) : 0;
-        const ulong src = (ulong(col) * 2 + g.x) * 256 + tid % 4 * 16;
-        // One half of "stage" is read by a product while the other is filled.
-        auto fill = [&](device const bfloat *from, ushort part) {
-            threadgroup bfloat *to = stage + (part & 1) * C * W + tid * 16;
-            device const vec<bfloat, 4> *x = reinterpret_cast<device const vec<bfloat, 4> *>(from + src + part * W);
-            UNROLL for (ushort i = 0; i < 4; ++i) reinterpret_cast<threadgroup vec<bfloat, 4> *>(to)[i] = x[i];
-        };
-        auto sheet = dot_keys.template get_destination_cooperative_tensor<Rows, Tile, float>();
-        UNROLL for (ushort i = 0; i < sheet.get_capacity(); ++i) sheet[i] = 0.0f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        fill(keys, 0);
+        for (ushort own = sg * OWN; own < min(ushort((sg + 1) * OWN), C); own += 16) {
+            if (at + own / 4 >= count) break;
+            device const bfloat4 *x[2] = {from[0] + place(at, own + line) + part, from[0] + place(at, own + line + 8) + part};
+            auto a = dot_keys.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+            auto b = dot_keys.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+            auto c = dot_keys.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+            UNROLL for (ushort i = 0; i < 16; ++i) c[i] = 0.0f;
+            UNROLL for (ushort k = 0; k < D / 4; k += 4) {
+                UNROLL for (ushort j = 0; j < 2; ++j) { const bfloat4 v = x[j][k]; UNROLL for (ushort t = 0; t < 4; ++t) a[4 * j + t] = v[t]; }
+                UNROLL for (ushort j = 0; j < 4; ++j) { const bfloat4 v = asked[(line + 8 * j) * (D / 4) + k + part]; UNROLL for (ushort t = 0; t < 4; ++t) b[4 * j + t] = v[t]; }
+                dot_keys.run(a, b, c);
+            }
+            UNROLL for (ushort h = 0; h < 2; ++h) UNROLL for (ushort j = 0; j < 2; ++j)
+                scores[(own + line + 8 * j) * (Q / 4) + part + 4 * h] = float4(c[8 * h + 4 * j], c[8 * h + 4 * j + 1], c[8 * h + 4 * j + 2], c[8 * h + 4 * j + 3]);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        UNROLL for (ushort part = 0; part < 4; ++part) {
-            Rows x(mine + part * W, dextents<int, 2>(W, Q), array<int, 2>({1, 256}));
-            Tile y(stage + (part & 1) * C * W, dextents<int, 2>(W, C));
-            dot_keys.run(x, y, sheet);
-            if (part < 3) {
-                fill(keys, part + 1);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
+        float4 s[C / 32], peak = 2 * LOWEST;
+        UNROLL for (ushort j = 0; j < C / 32; ++j) {
+            const uint key = j * 32 + lane, entry = at + key / 4, seen = entry < count ? blocks[entry] : 0;
+            const bool open = (seen >> (28 + sg / 2) & 1) && (seen & 0xfffffffu) * 4 + key % 4 <= p.a + row + sg / 2;
+            s[j] = open ? scores[key * (Q / 4) + sg] * 0.0625f : 2 * LOWEST;
+            peak = max(peak, s[j]);
         }
-        sheet.store(tensor<threadgroup float, dextents<int, 2>, tensor_inline>(scores, dextents<int, 2>(C, Q)));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        fill(values, 0);
-
-        uint seen[2], cols[2];
-        UNROLL for (ushort j = 0; j < 2; ++j) {
-            const uint e = at + (j * 32 + lane) / 4;
-            seen[j] = e < count ? blocks[e] : 0;
-            cols[j] = (seen[j] & 0xfffffffu) * 4 + lane % 4;
+        peak = simd_max(peak);
+        // Sums move to a new maximum only when it is much larger.
+        const bool4 rise = peak > top + 8.0f;
+        const float4 fade = select(float4(1.0f), exp(top - peak), rise);
+        top = select(top, peak, rise);
+        if (lane == 0) { if (any(rise)) moved[0] = at + 1; UNROLL for (ushort i = 0; i < 4; ++i) scale[sg * 4 + i] = fade[i]; }
+        float4 add = 0;
+        UNROLL for (ushort j = 0; j < C / 32; ++j) {
+            const half4 e = half4(exp(s[j] - top));
+            parts[((j * 32 + lane) * (Q / 4) + sg) * 2] = e;
+            add += float4(e);
         }
-        UNROLL for (ushort i = 0; i < OWN; ++i) {
-            const ushort at_row = i * SGS + sg, r = at_row / 8;
-            float2 s;
-            UNROLL for (ushort j = 0; j < 2; ++j) {
-                const bool open = (seen[j] >> (28 + r) & 1) && cols[j] <= p.a + row + r;
-                s[j] = open ? scores[at_row * C + j * 32 + lane] * 0.0625f : 2 * LOWEST;
-            }
-            const float peak = simd_max(max(s.x, s.y));
-            float fade = 1.0f;
-            // Sums move to a new maximum only when it is much larger.
-            if (peak > top[i] + 8.0f) {
-                fade = exp(top[i] - peak);
-                top[i] = peak;
-                if (lane == 0) moved[0] = at + 1;
-            }
-            const half2 e = half2(exp(s - top[i]));
-            parts[at_row * C + lane] = e.x;
-            parts[at_row * C + 32 + lane] = e.y;
-            sum[i] = sum[i] * fade + simd_sum(float(e.x) + float(e.y));
-            if (lane == 0) scale[at_row] = fade;
-        }
+        sum = sum * fade + simd_sum(add);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (moved[0] == at + 1)
-            for (ushort i = 0; i < cells; ++i) {
-                const float fade = scale[o0.get_multidimensional_index(i)[1]];
-                o0[i] *= fade; o1[i] *= fade; o2[i] *= fade; o3[i] *= fade;
+            UNROLL for (ushort h = 0; h < 2; ++h) UNROLL for (ushort j = 0; j < 2; ++j) {
+                const float f = scale[16 * h + line + 8 * j];
+                UNROLL for (ushort t = 0; t < 4; ++t) { sums[h][4 * j + t] *= f; sums[h][8 + 4 * j + t] *= f; }
             }
-        Parts x(parts, dextents<int, 2>(C, Q));
-        UNROLL for (ushort part = 0; part < 4; ++part) {
-            Tile y(stage + (part & 1) * C * W, dextents<int, 2>(W, C));
-            if (part == 0) add_values.run(x, y, o0);
-            else if (part == 1) add_values.run(x, y, o1);
-            else if (part == 2) add_values.run(x, y, o2);
-            else add_values.run(x, y, o3);
-            if (part < 3) {
-                fill(values, part + 1);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto a = add_values.template get_left_input_cooperative_tensor<half, bfloat, float>();
+        auto b = add_values.template get_right_input_cooperative_tensor<half, bfloat, float>();
+        auto c0 = add_values.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+        auto c1 = c0;
+        UNROLL for (ushort i = 0; i < 16; ++i) { c0[i] = sums[0][i]; c1[i] = sums[1][i]; }
+        for (ushort k = 0; k < C && at + k / 4 < count; k += 16) {
+            UNROLL for (ushort j = 0; j < 2; ++j) {
+                device const bfloat4 *v = from[1] + place(at, k + line + 8 * j) + sg * 8 + part;
+                const bfloat4 v0 = v[0], v1 = v[4];
+                UNROLL for (ushort t = 0; t < 4; ++t) { b[4 * j + t] = v0[t]; b[8 + 4 * j + t] = v1[t]; }
+            }
+            UNROLL for (ushort h = 0; h < 2; ++h) {
+                UNROLL for (ushort j = 0; j < 2; ++j) { const half4 e = parts[((k + line + 8 * j) * (Q / 4) + 4 * h + part) * 2]; UNROLL for (ushort t = 0; t < 4; ++t) a[4 * j + t] = e[t]; }
+                if (h == 0) add_values.run(a, b, c0); else add_values.run(a, b, c1);
             }
         }
+        UNROLL for (ushort i = 0; i < 16; ++i) { sums[0][i] = c0[i]; sums[1][i] = c1[i]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) for (ushort i = 0; i < OWN; ++i) scale[i * SGS + sg] = 1.0f / sum[i];
+    if (lane == 0) UNROLL for (ushort i = 0; i < 4; ++i) scale[sg * 4 + i] = 1.0f / sum[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (ushort i = 0; i < cells; ++i) {
-        const auto cell = o0.get_multidimensional_index(i);
-        const uint r = cell[1] / 8, head = g.x * 8 + cell[1] % 8;
-        if (!o0.is_valid_element(i) || row + r >= p.rows) continue;
-        const float4 v = float4(o0[i], o1[i], o2[i], o3[i]) * scale[cell[1]];
-        UNROLL for (ushort part = 0; part < 4; ++part) {
-            const uint d = part * W + cell[0];
+    UNROLL for (ushort h = 0; h < 2; ++h) UNROLL for (ushort j = 0; j < 2; ++j) {
+        const uint query = 16 * h + line + 8 * j, r = query / 8, head = g.x * 8 + query % 8;
+        if (row + r >= p.rows) continue;
+        UNROLL for (ushort w = 0; w < 2; ++w) UNROLL for (ushort t = 0; t < 4; ++t) {
+            const uint d = sg * 32 + 16 * w + 4 * part + t;
             const float z = gate[(row + r) * 9216 + head * 512 + 256 + d];
-            const float y = fit(v[part] / (1.0f + exp(-z)), p.b);
-            const uint at = (row + r) * 4096 + head * 256 + d;
-            if (p.b & 2) reinterpret_cast<device half *>(out)[at] = narrow(y, broken, row + r);
-            else out[at] = y;
+            const float y = fit(sums[h][8 * w + 4 * j + t] * scale[query] / (1.0f + exp(-z)), p.b);
+            const uint to = (row + r) * 4096 + head * 256 + d;
+            if (p.b & 2) reinterpret_cast<device half *>(out)[to] = narrow(y, broken, row + r);
+            else out[to] = y;
         }
     }
 }

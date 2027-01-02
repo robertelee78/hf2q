@@ -526,13 +526,20 @@ impl Graph<'_> {
             }
             Window { spans: spans.clone(), trail, held, x, layer: 1 }
         };
+        // Nothing reads what the last layer adds to the rows of a window inside a
+        // prompt, unless the draft block follows. Later rows only need its keys.
+        let unread = rows > SMALL && self.draft.is_none() && self.seen.is_none() && emit.iter().all(|r| r.is_empty());
         let s = &self.scratch;
         let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
         for (layer, block) in blocks.iter().enumerate().take(until).skip(first) {
             if layer == PLE_LAYER && ngrams {
                 run.ngrams(block, &mut x)?;
             }
-            run.layer(block, layer, &mut x)?;
+            if layer == LAYERS - 1 && unread {
+                run.keys(block, layer, &mut x)?;
+            } else {
+                run.layer(block, layer, &mut x)?;
+            }
             // Keep the GPU busy while the rest is encoded.
             if (layer - first) % 8 == 0 {
                 run.pass.send()?;
