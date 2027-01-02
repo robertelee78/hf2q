@@ -21,7 +21,7 @@ Speeds are for an M5 Ultra unless it says otherwise. mlx-serve is version 26.12.
 - With drafting off, agents that are writing get more of the time while another agent's prompt is read: one agent writes 16.6 tokens per second instead of 12.2 (mlx-serve 15.6). The prompt is read at 3,644 tokens per second instead of 3,990 (mlx-serve 2,295).
 - Qwen4: an agent that writes while another agent's long prompt is read is no longer held back. On an M5 Ultra it writes 75 tokens per second with drafting instead of 58 (mlx-serve 65), and the prompt is read at 7,421 tokens per second instead of 7,974 (mlx-serve 5,445).
 - Qwen4: several agents that start at once get their prompts read faster. Four prompts of 5,000 tokens with drafting are read at 11,043 tokens per second instead of 10,143 (mlx-serve 9,558).
-- Qwen4 writes at a steady speed. Without drafting four agents with 40,000 tokens each wrote 342 or 369 tokens per second, depending on the processor core that macOS chose. Now it is 370 each time (mlx-serve 345).
+- Qwen4 writes at a steady speed. Without drafting, four agents with 40,000 tokens each wrote 360 to 369 tokens per second, in some runs only 342. Now it is 370 in every round (mlx-serve 345).
 - Qwen4 on an M5 Max with 128 GB reads a long new prompt with drafting on as fast as with it off: 40,000 tokens at 5,544 tokens per second (mlx-serve 5,473).
 
 ## [0.1.41]
