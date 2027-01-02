@@ -214,8 +214,8 @@ kernel void q4_score_tensor(constant Params &p [[buffer(0)]], device half *q [[b
 // Eight query heads of four rows against the keys of one key head, C at a time.
 // First each SIMD group multiplies the queries with its own keys, then it takes the
 // softmax of four queries, then it adds up its own 32 dimensions of the values. So
-// the groups wait for each other only twice for C keys. Lanes load their own elements
-// of the operands, at the places of the M5 family.
+// the groups wait for each other three times for C keys. Lanes load their own elements
+// of the operands: four columns each of rows that are eight apart, as on the M5 family.
 // a: committed rows. b: cut, 2 for F16. "list" has a tile's blocks in
 // ascending order, after their number: bits 28 and up tell which of its rows
 // may see the block.
@@ -238,11 +238,11 @@ kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bflo
     const uint count = blocks[-1];
     device const bfloat4 *mine = reinterpret_cast<device const bfloat4 *>(q + ulong(g.x * p.rows + row) * 2048);
     device const bfloat4 *from[2] = {reinterpret_cast<device const bfloat4 *>(keys + g.x * D), reinterpret_cast<device const bfloat4 *>(values + g.x * D)};
-    // Of 16 columns this lane has the four of "part", and of 8 rows "line".
-    const ushort part = ((lane >> 2) & 2) | (lane & 1), line = ((lane >> 2) & 4) | ((lane >> 1) & 3);
-
     matmul2d<matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> dot_keys;
     matmul2d<matmul2d_descriptor(16, 32, 16, true, false, false, matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> add_values;
+    // Of 16 columns this lane has the four of "part", and of 8 rows "line".
+    const auto cell = dot_keys.template get_left_input_cooperative_tensor<bfloat, bfloat, float>().get_multidimensional_index(ushort(0));
+    const ushort part = cell[0] / 4, line = cell[1];
     float sums[2][16] = {};
     float4 top = LOWEST, sum = 0;
     if (sg == 0 && lane == 0) moved[0] = 0;
