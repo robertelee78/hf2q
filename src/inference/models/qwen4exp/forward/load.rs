@@ -386,7 +386,9 @@ impl Source {
         Ok(())
     }
 
-    pub fn load<'d>(&self, device: &'d MlxDevice, limit: usize) -> Result<Graph<'d>> {
+    /// `borrow`: unpack the matrices of long windows beyond the limit, until
+    /// `Graph::close_matrices`.
+    pub fn load<'d>(&self, device: &'d MlxDevice, limit: usize, borrow: bool) -> Result<Graph<'d>> {
         let (mut weight_bytes, largest) = measure(&self.files)?;
         ensure!(
             largest <= device.metal_device().max_buffer_length() as usize && weight_bytes <= limit,
@@ -452,9 +454,9 @@ impl Source {
             paired: self.files.projector().is_some(),
         };
         let extra = self.open_bytes()?;
-        if graph.gpu.tensor && extra != 0 && weight_bytes + extra <= limit {
+        if graph.gpu.tensor && extra != 0 && (borrow || weight_bytes + extra <= limit) {
             graph.open_matrices()?;
-            graph.weight_bytes += extra;
+            graph.weight_bytes += if borrow { 0 } else { extra };
         }
         Ok(graph)
     }

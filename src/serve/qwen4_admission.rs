@@ -355,7 +355,7 @@ fn admit(
     // Ledger::admit, after the teardown wait and on every competing admission.
     let device = MlxDevice::new()?;
     let matrix_units = forward::matrix_units(&device);
-    let weights = Weights::new(files, matrix_units)?;
+    let (weights, open) = Weights::new(files, matrix_units)?;
     let physical = ple::Capacity::read(Some(&device))?.physical_bytes;
     let parked = config
         .slot_spill_budget_bytes
@@ -391,8 +391,16 @@ fn admit(
             windows.insert(0, (forward::LONG, several, most));
             windows.insert(0, (forward::LONG, several, 0));
         }
-        let windows = &windows;
-        for (&weights, &(window, parts, lent)) in weights.iter().flat_map(|w| windows.iter().map(move |n| (w, n))) {
+        // Conversations are rarely all full. What they leave has room for the
+        // unpacked matrices, before anything is given up for these.
+        let spare = u64::from(slots) * cache.bytes(context, true)?.total()? as u64;
+        let borrowed = if 2 * open <= spare { open } else { 0 };
+        let choices = weights.iter().enumerate().flat_map(|(i, &w)| {
+            let first = i == 0 && borrowed != 0;
+            let w = Weights { borrowed: if first { 0 } else { borrowed }, ..w };
+            windows[..if first { 1 } else { windows.len() }].iter().map(move |&n| (w, n))
+        });
+        for (weights, (window, parts, lent)) in choices {
             let candidate = Candidate {
                 profile: Profile {
                     weights,
@@ -719,6 +727,8 @@ pub(super) struct Runtime {
     pub ple: ple::Charge,
     pub parts: bool,
     pub weights: usize,
+    /// More of them, in memory that the slots do not use yet.
+    pub borrowed: usize,
     pub committed: usize,
     pub pending: usize,
     /// Memory for conversations that no slot holds.
@@ -781,6 +791,7 @@ fn runtime(decision: Decision, reservation: Reservation, files: Arc<Files>) -> R
         ple: terms.ple,
         parts: terms.parts,
         weights: terms.weights.body as usize,
+        borrowed: terms.weights.borrowed as usize,
         committed: slot.committed as usize,
         pending: slot.window_payload as usize,
         stash: terms.provisional.stash as usize,

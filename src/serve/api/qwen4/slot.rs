@@ -9,7 +9,7 @@ use crate::inference::models::qwen4exp::cache::{
 };
 use crate::inference::glp::flash1017::AdmittedStandard;
 use crate::inference::models::qwen4exp::files;
-use crate::inference::models::qwen4exp::forward::{EMITTED, GROUP};
+use crate::inference::models::qwen4exp::forward::{Graph, EMITTED, GROUP};
 use crate::serve::qwen4_admission::{Runtime, MARKS};
 use anyhow::{Context, Result};
 use mlx_native::MlxDevice;
@@ -308,6 +308,8 @@ pub(super) struct Conversations {
     /// leave some of theirs.
     own: usize,
     parked: usize,
+    /// What the graph's unpacked matrices take of the slots' memory.
+    borrowed: usize,
     clock: u64,
 }
 
@@ -358,12 +360,14 @@ impl Conversations {
             stash: Vec::new(),
             own: runtime.stash,
             parked: runtime.parked,
+            borrowed: runtime.borrowed,
             clock: 0,
         })
     }
 
-    /// What the stash may take when slot `grows` gets room for `rows` rows.
-    fn budget(&self, grows: usize, rows: usize) -> Result<usize> {
+    /// What the slots leave of their memory when slot `grows` gets room for
+    /// `rows` rows.
+    fn free(&self, grows: usize, rows: usize) -> Result<usize> {
         let mut free = self.committed * self.slots.len();
         for (i, slot) in self.slots.iter().enumerate() {
             let has = slot.cache.as_ref().map_or(0, |c| c.capacity().max(slot.room));
@@ -372,7 +376,23 @@ impl Conversations {
                 free = free.saturating_sub(self.plan.bytes(rows.min(self.context), true)?.total()?);
             }
         }
-        Ok(self.parked.min(self.own + free).max(self.own))
+        Ok(free)
+    }
+
+    /// What the stash may take then.
+    fn budget(&self, grows: usize, rows: usize) -> Result<usize> {
+        let free = self.free(grows, rows)?.saturating_sub(self.borrowed);
+        Ok(self.parked.min(self.own + free))
+    }
+
+    /// Conversations come before the unpacked matrices, which only save time.
+    fn take_back(&mut self, graph: &mut Graph<'_>, grows: usize, rows: usize) -> Result<()> {
+        if self.borrowed > self.free(grows, rows)? {
+            tracing::info!("the conversations need the memory of the unpacked matrices; long prompts are read a little slower now");
+            graph.close_matrices();
+            self.borrowed = 0;
+        }
+        Ok(())
     }
 
     /// Every conversation on disk that this model can go on with.
@@ -491,6 +511,7 @@ impl Conversations {
     pub(super) fn reserve(
         &mut self,
         device: &MlxDevice,
+        graph: &mut Graph<'_>,
         i: usize,
         rows: usize,
         prompt: usize,
@@ -507,6 +528,7 @@ impl Conversations {
         } else {
             return Ok(());
         };
+        self.take_back(graph, i, next)?;
         // Parked conversations make way for one that needs its memory.
         let budget = self.budget(i, next)?;
         self.make_room(budget);
@@ -534,6 +556,7 @@ impl Conversations {
     pub(super) fn begin(
         &mut self,
         device: &MlxDevice,
+        graph: &mut Graph<'_>,
         req: &super::Request,
         want: &[u8],
     ) -> Result<Option<(usize, usize)>> {
@@ -602,7 +625,7 @@ impl Conversations {
             (None, None, Some(i)) => Some(Source::Slot(i)),
             _ => saved.map(Source::Disk),
         };
-        let cached = match self.fill(device, dest, source, best.rows, parts, want) {
+        let cached = match self.fill(device, graph, dest, source, best.rows, parts, want) {
             Ok(rows) => rows,
             Err(error) => {
                 self.slots[dest].clear();
@@ -655,6 +678,7 @@ impl Conversations {
     fn fill(
         &mut self,
         device: &MlxDevice,
+        graph: &mut Graph<'_>,
         dest: usize,
         source: Option<Source>,
         rows: usize,
@@ -685,7 +709,7 @@ impl Conversations {
             self.slots[dest].cache = Some(self.blank(device, rows)?);
             self.slots[dest].room = 0;
         }
-        self.reserve(device, dest, rows, rows, 0)?;
+        self.reserve(device, graph, dest, rows, rows, 0)?;
         let exact = |marks: &[Mark]| {
             let mark = marks.iter().find(|m| m.rows() == rows).cloned();
             mark.context("missing Qwen4 mark")
@@ -695,6 +719,7 @@ impl Conversations {
             Some(Source::Disk(least)) => {
                 // A saved conversation may be longer than what it shares with
                 // this prompt, and needs memory for all of it first.
+                self.take_back(graph, dest, self.context)?;
                 self.slots.iter_mut().for_each(|slot| slot.copy = Vec::new());
                 let slot = &mut self.slots[dest];
                 let saved = match (&mut slot.journal, &mut slot.cache) {
