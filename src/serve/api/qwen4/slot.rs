@@ -385,13 +385,16 @@ impl Conversations {
         Ok(self.parked.min(self.own + free))
     }
 
-    /// Conversations come before the unpacked matrices, which only save time.
+    /// Before slot `grows` gets memory for `rows` rows: who borrowed it makes
+    /// way. The unpacked matrices only save time, so they go first.
     fn take_back(&mut self, graph: &mut Graph<'_>, grows: usize, rows: usize) -> Result<()> {
         if self.borrowed > self.free(grows, rows)? {
             tracing::info!("the conversations need the memory of the unpacked matrices; long prompts are read a little slower now");
             graph.close_matrices();
             self.borrowed = 0;
         }
+        let budget = self.budget(grows, rows)?;
+        self.make_room(budget);
         Ok(())
     }
 
@@ -422,11 +425,11 @@ impl Conversations {
 
     /// Do a small part of what the next new conversations would wait for. True
     /// if there is more to do. Nothing while the Mac is short of memory.
-    pub(super) fn prepare(&mut self, device: &MlxDevice) -> Result<bool> {
+    pub(super) fn prepare(&mut self, device: &MlxDevice, graph: &mut Graph<'_>) -> Result<bool> {
         if crate::core::hardware::memory_is_short() {
             return Ok(false);
         }
-        Ok(self.make_ready(device)? || self.copy_ahead()?)
+        Ok(self.make_ready(device, graph)? || self.copy_ahead()?)
     }
 
     /// The idle slots, in the order in which new conversations take them: the
@@ -487,13 +490,15 @@ impl Conversations {
     }
 
     /// Set up one plane of a new conversation's memory: all of them take 30 ms.
-    fn make_ready(&mut self, device: &MlxDevice) -> Result<bool> {
+    fn make_ready(&mut self, device: &MlxDevice, graph: &mut Graph<'_>) -> Result<bool> {
         let rows = room(0, self.context);
-        let fresh = self.slots.iter_mut().filter(|s| !s.busy && s.rows() == 0);
-        let short = |s: &&mut Slot| s.cache.as_ref().is_none_or(|c| c.capacity() < rows);
-        let Some(slot) = fresh.take(READY).find(short) else {
+        let mut fresh = (0..self.slots.len()).filter(|&i| !self.slots[i].busy && self.slots[i].rows() == 0).take(READY);
+        let short = |&i: &usize| self.slots[i].cache.as_ref().is_none_or(|c| c.capacity() < rows);
+        let Some(i) = fresh.find(short) else {
             return Ok(false);
         };
+        self.take_back(graph, i, rows)?;
+        let slot = &mut self.slots[i];
         if slot.cache.is_none() {
             let metal = Backend::Metal(device);
             slot.cache = Some(Cache::allocate(self.plan.clone(), 1, metal, self.committed)?);
@@ -529,9 +534,6 @@ impl Conversations {
             return Ok(());
         };
         self.take_back(graph, i, next)?;
-        // Parked conversations make way for one that needs its memory.
-        let budget = self.budget(i, next)?;
-        self.make_room(budget);
         self.slots[i].room = next;
         let cache = self.slots[i].cache()?;
         if have < rows.min(context) {
@@ -693,11 +695,12 @@ impl Conversations {
             };
             self.keep(dest, held)?;
         }
-        let slot = &mut self.slots[dest];
         if stays {
-            slot.rewind(rows, parts)?;
+            self.slots[dest].rewind(rows, parts)?;
             return Ok(rows);
         }
+        self.take_back(graph, dest, room(rows, self.context))?;
+        let slot = &mut self.slots[dest];
         slot.clear();
         if let Some(cache) = &mut slot.cache {
             cache.reset_for(&self.plan);

@@ -381,8 +381,8 @@ impl Schedule<'_, '_> {
                     continue;
                 }
                 // Nobody waits: get ready for new conversations.
-                let ready = &mut self.lane.conversations;
-                if jobs.is_empty() && ready.prepare(self.lane.device).unwrap_or(false) {
+                let lane = &mut self.lane;
+                if jobs.is_empty() && lane.conversations.prepare(lane.device, &mut lane.graph).unwrap_or(false) {
                     continue;
                 }
                 let Some(job) = jobs.blocking_recv() else {
