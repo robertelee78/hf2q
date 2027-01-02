@@ -339,6 +339,11 @@ impl Cache {
         Ok(branch)
     }
 
+    /// Bytes of all planes, also of those that are larger than `capacity` needs.
+    pub fn allocated(&self) -> Result<usize> {
+        self.storage.iter().try_fold(0, |sum, plane| Ok(sum + plane.read()?.len()))
+    }
+
     /// The planes that are too small for `capacity` rows, and their new rows.
     fn too_small(&self, capacity: usize) -> Result<Vec<(usize, usize)>> {
         let mut short = Vec::new();

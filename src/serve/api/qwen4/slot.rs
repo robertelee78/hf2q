@@ -387,11 +387,16 @@ impl Conversations {
 
     /// Whether the unpacked matrices still fit when slot `grows` gets room for
     /// `rows` rows and copies take `held` bytes. What goes away only afterwards
-    /// counts too: the old memory of every slot that grows.
+    /// counts too: the old memory of every slot that grows. And so do larger
+    /// planes that a prompt left when it was given up.
     fn fits(&self, grows: usize, rows: usize, held: usize) -> Result<bool> {
         let mut used = self.borrowed + held.saturating_sub(self.own);
         for (i, slot) in self.slots.iter().enumerate() {
             let old = slot.cache.as_ref().map_or(0, Cache::capacity);
+            if let Some(cache) = &slot.cache {
+                let counted = self.plan.bytes(old.max(slot.room).min(self.context), true)?.total()?;
+                used += cache.allocated()?.saturating_sub(counted);
+            }
             if i == grows || slot.room > old {
                 used += self.plan.bytes(old.max(room(0, self.context)), true)?.total()?;
             }
@@ -518,7 +523,7 @@ impl Conversations {
             let metal = Backend::Metal(device);
             slot.cache = Some(Cache::allocate(self.plan.clone(), 1, metal, self.committed)?);
         }
-        slot.room = slot.room.max(rows);
+        slot.room = rows;
         slot.cache()?.grow(device, rows, 1)?;
         Ok(true)
     }
@@ -552,8 +557,7 @@ impl Conversations {
         // Parked conversations make way for one that needs its memory.
         let budget = self.budget(i, next)?;
         self.make_room(budget);
-        // A prompt that was given up may have left larger planes.
-        self.slots[i].room = self.slots[i].room.max(next);
+        self.slots[i].room = next;
         let cache = self.slots[i].cache()?;
         if have < rows.min(context) {
             cache.grow(device, next, usize::MAX)?;
