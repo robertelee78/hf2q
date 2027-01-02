@@ -381,20 +381,25 @@ impl Conversations {
 
     /// What the stash may take then.
     fn budget(&self, grows: usize, rows: usize) -> Result<usize> {
-        let free = self.free(grows, rows)?.saturating_sub(self.borrowed);
+        let free = self.free(grows, rows)?;
         Ok(self.parked.min(self.own + free).max(self.own))
     }
 
     /// Before slot `grows` gets memory for `rows` rows: the unpacked matrices
     /// only save time, so they go first, and no conversation is forgotten for
-    /// them. They must also fit beside what goes away only afterwards: the
-    /// slot's old memory, and `source` bytes that are copied into it.
+    /// them. They must also fit beside what goes away only afterwards: the old
+    /// memory of every slot that grows, and `source` bytes of a copy.
     fn close_matrices(&mut self, graph: &mut Graph<'_>, grows: usize, rows: usize, source: usize) -> Result<()> {
         if self.borrowed == 0 {
             return Ok(());
         }
-        let old = self.slots[grows].cache.as_ref().map_or(0, Cache::capacity).max(room(0, self.context));
-        let beside = self.plan.bytes(old, true)?.total()? + source;
+        let mut beside = source;
+        for (i, slot) in self.slots.iter().enumerate() {
+            let old = slot.cache.as_ref().map_or(0, Cache::capacity);
+            if i == grows || slot.room > old {
+                beside += self.plan.bytes(old.max(room(0, self.context)), true)?.total()?;
+            }
+        }
         let stash = self.held().saturating_sub(self.own);
         if self.borrowed + beside + stash > self.free(grows, rows)? {
             tracing::info!("the conversations need the memory of the unpacked matrices; long prompts are read a little slower now");
@@ -459,7 +464,9 @@ impl Conversations {
             }
             let cache = slot.cache.as_ref().context("Qwen4 slot not active")?;
             held += cache.stash_bytes(&slot.marks)?.saturating_sub(slot.copied());
-            if held > self.budget(i, 0)? {
+// A copy made early is not worth the unpacked matrices.
+            let lent = self.borrowed > 0 && self.borrowed + held.saturating_sub(self.own) > self.free(i, 0)?;
+            if lent || held > self.budget(i, 0)? {
                 return Ok(false);
             }
             let slot = &mut self.slots[i];
@@ -704,7 +711,7 @@ impl Conversations {
                 Some(Source::Stash(stash)) => stash.bytes(),
                 _ => 0,
             };
-            self.keep(dest, held)?;
+            self.keep(graph, dest, held)?;
         }
         if stays {
             self.slots[dest].rewind(rows, parts)?;
@@ -795,7 +802,7 @@ impl Conversations {
 
     /// Copy a slot's conversation to memory, unless it is larger than what is
     /// allowed next to the `held` bytes of a copy in use.
-    fn keep(&mut self, i: usize, held: usize) -> Result<()> {
+    fn keep(&mut self, graph: &mut Graph<'_>, i: usize, held: usize) -> Result<()> {
         let slot = &self.slots[i];
         let Some(cache) = &slot.cache else {
             return Ok(());
@@ -805,6 +812,7 @@ impl Conversations {
         if bytes > budget {
             return Ok(());
         }
+        self.close_matrices(graph, i, 0, bytes)?;
         // The copy is a part of these bytes, and used here or not at all.
         let copy = std::mem::take(&mut self.slots[i].copy);
         let old = self.make_room(budget - bytes);
