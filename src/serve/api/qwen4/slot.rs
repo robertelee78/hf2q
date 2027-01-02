@@ -386,9 +386,13 @@ impl Conversations {
     }
 
     /// Before slot `grows` gets memory for `rows` rows: who borrowed it makes
-    /// way. The unpacked matrices only save time, so they go first.
-    fn take_back(&mut self, graph: &mut Graph<'_>, grows: usize, rows: usize) -> Result<()> {
-        if self.borrowed > self.free(grows, rows)? {
+    /// way. The unpacked matrices only save time, so they go first. They must
+    /// also fit beside what goes away only afterwards: the slot's old memory,
+    /// and `source` bytes that are copied into it.
+    fn take_back(&mut self, graph: &mut Graph<'_>, grows: usize, rows: usize, source: usize) -> Result<()> {
+        let old = self.slots[grows].cache.as_ref().map_or(0, Cache::capacity).max(room(0, self.context));
+        let beside = self.plan.bytes(old, true)?.total()? + source;
+        if self.borrowed > 0 && self.borrowed + beside > self.free(grows, rows)? {
             tracing::info!("the conversations need the memory of the unpacked matrices; long prompts are read a little slower now");
             graph.close_matrices();
             self.borrowed = 0;
@@ -497,13 +501,13 @@ impl Conversations {
         let Some(i) = fresh.find(short) else {
             return Ok(false);
         };
-        self.take_back(graph, i, rows)?;
+        self.take_back(graph, i, rows, 0)?;
         let slot = &mut self.slots[i];
         if slot.cache.is_none() {
             let metal = Backend::Metal(device);
             slot.cache = Some(Cache::allocate(self.plan.clone(), 1, metal, self.committed)?);
         }
-        slot.room = rows;
+        slot.room = slot.room.max(rows);
         slot.cache()?.grow(device, rows, 1)?;
         Ok(true)
     }
@@ -533,8 +537,9 @@ impl Conversations {
         } else {
             return Ok(());
         };
-        self.take_back(graph, i, next)?;
-        self.slots[i].room = next;
+        self.take_back(graph, i, next, 0)?;
+        // A prompt that was given up may have left larger planes.
+        self.slots[i].room = self.slots[i].room.max(next);
         let cache = self.slots[i].cache()?;
         if have < rows.min(context) {
             cache.grow(device, next, usize::MAX)?;
@@ -632,6 +637,7 @@ impl Conversations {
             Err(error) => {
                 self.slots[dest].clear();
                 self.slots[dest].cache = None;
+                self.slots[dest].room = 0;
                 return Err(error);
             }
         };
@@ -699,7 +705,11 @@ impl Conversations {
             self.slots[dest].rewind(rows, parts)?;
             return Ok(rows);
         }
-        self.take_back(graph, dest, room(rows, self.context))?;
+        let copied = match &source {
+            Some(Source::Stash(stash)) => stash.bytes(),
+            _ => 0,
+        };
+        self.take_back(graph, dest, room(rows, self.context), copied)?;
         let slot = &mut self.slots[dest];
         slot.clear();
         if let Some(cache) = &mut slot.cache {
@@ -722,7 +732,7 @@ impl Conversations {
             Some(Source::Disk(least)) => {
                 // A saved conversation may be longer than what it shares with
                 // this prompt, and needs memory for all of it first.
-                self.take_back(graph, dest, self.context)?;
+                self.take_back(graph, dest, self.context, 0)?;
                 self.slots.iter_mut().for_each(|slot| slot.copy = Vec::new());
                 let slot = &mut self.slots[dest];
                 let saved = match (&mut slot.journal, &mut slot.cache) {

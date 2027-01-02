@@ -392,9 +392,11 @@ fn admit(
             windows.insert(0, (forward::LONG, several, 0));
         }
         // Conversations are rarely all full. What they leave has room for the
-        // unpacked matrices, before anything is given up for these.
+        // unpacked matrices, before anything is given up for these. The start
+        // itself takes one small conversation.
         let spare = u64::from(slots) * cache.bytes(context, true)?.total()? as u64;
-        let borrowed = if 2 * open <= spare { open } else { 0 };
+        let small = cache.bytes(context.min(32 << 10), true)?.total()? as u64;
+        let borrowed = if 2 * (open + small) <= spare { open } else { 0 };
         let choices = weights.iter().enumerate().flat_map(|(i, &w)| {
             let first = i == 0 && borrowed != 0;
             let w = Weights { borrowed: if first { 0 } else { borrowed }, ..w };
