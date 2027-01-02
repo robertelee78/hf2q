@@ -205,7 +205,7 @@ for drafting in args.drafting.split(','):
         middle, verdict = [statistics.median(r) for r in runs], ''
         if len(runs) == 2:
             clear = same and min(runs[0]) > max(runs[1])
-            verdict = ('faster' if clear else 'NOT THE SAME NUMBER OF TOKENS' if not same else 'SLOWER' if middle[0] <= middle[1] else 'NOT CLEAR') + f' {middle[0] / middle[1] - 1:+.1%}'
+            verdict = ('faster' if clear else 'NOT THE SAME NUMBER OF TOKENS' if not same else 'SLOWER' if middle[0] <= middle[1] else 'NOT CLEAR') + (f' {middle[0] / middle[1] - 1:+.1%}' if middle[1] else '')
             behind |= not clear
         print(f'| {row} | ' + ' | '.join(f'{m:,.0f}' if m >= 1000 else f'{m:.1f}' for m in middle) + f' | {verdict} |')
     print(flush=True)
